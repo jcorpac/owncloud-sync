@@ -199,10 +199,58 @@ class SkillDrivenQATest(unittest.TestCase):
         and contain only safe placeholder values.
         """
         env_example = (PROJECT_ROOT / ".env.example").read_text(encoding="utf-8")
-        self.assertIn("OWNCLOUD_URL=https://cloud.example.com", env_example)
-        self.assertIn("OWNCLOUD_USERNAME=your_username", env_example)
-        self.assertIn("OWNCLOUD_PASSWORD=your_password_or_app_token", env_example)
+        self.assertIn("OWNCLOUD_URL='https://cloud.example.com'", env_example)
+        self.assertIn("OWNCLOUD_USERNAME='your_username'", env_example)
+        self.assertIn("OWNCLOUD_PASSWORD='your_password_or_app_token'", env_example)
         self.assertIn("SYNC_WEBHOOK_PORT=18080", env_example)
+
+    def test_parse_raw_dotenv_preserves_dollar_signs_in_urls_and_passwords(self) -> None:
+        """
+        Verify SyncConfig.from_env(dotenv_path=...) reads raw .env values literally
+        (both unquoted and single-quoted) without expanding '$VAR', recovers '$'
+        even when os.environ was mangled by Docker Compose, and percent-encodes '$' -> '%24'
+        in webdav_root_url() without double-encoding existing '%24'.
+        """
+        raw_space_url = (
+            "https://ocis.example.com/dav/spaces/"
+            "11111111-2222-3333-4444-555555555555$a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        )
+        encoded_space_url = (
+            "https://ocis.example.com/dav/spaces/"
+            "11111111-2222-3333-4444-555555555555%24a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        )
+
+        # 1. Unquoted .env file while os.environ has Docker-Compose-mangled values
+        dotenv_unquoted = Path(self.tmp_dir.name) / "unquoted.env"
+        dotenv_unquoted.write_text(
+            f"OWNCLOUD_URL={raw_space_url}\n"
+            "OWNCLOUD_USERNAME=nasuser\n"
+            "OWNCLOUD_PASSWORD=p@ss$w0rd$123\n",
+            encoding="utf-8",
+        )
+        mangled_env = {
+            "OWNCLOUD_URL": "https://ocis.example.com/dav/spaces/11111111-2222-3333-4444-555555555555-e5f6-7890-abcd-ef1234567890",
+            "OWNCLOUD_USERNAME": "nasuser",
+            "OWNCLOUD_PASSWORD": "p@ss",
+        }
+        with patch.dict(os.environ, mangled_env, clear=True):
+            cfg1 = SyncConfig.from_env(dotenv_path=dotenv_unquoted)
+            self.assertEqual(cfg1.owncloud_url, raw_space_url)
+            self.assertEqual(cfg1.password, "p@ss$w0rd$123")
+            self.assertEqual(cfg1.webdav_root_url(), encoded_space_url)
+
+        # 2. Single-quoted .env file and already-percent-encoded '%24' URL (no double encoding)
+        dotenv_quoted = Path(self.tmp_dir.name) / "quoted.env"
+        dotenv_quoted.write_text(
+            f"OWNCLOUD_URL='{encoded_space_url}'\n"
+            "OWNCLOUD_USERNAME='nasuser'\n"
+            "OWNCLOUD_PASSWORD='p@ss$$w0rd$123'\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            cfg2 = SyncConfig.from_env(dotenv_path=dotenv_quoted)
+            self.assertEqual(cfg2.password, "p@ss$w0rd$123")
+            self.assertEqual(cfg2.webdav_root_url(), encoded_space_url)
 
     def test_webhook_port_default_18080_and_consistent_container_config(self) -> None:
         """
