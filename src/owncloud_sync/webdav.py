@@ -26,6 +26,7 @@ PROPFIND_BODY = """<?xml version="1.0" encoding="utf-8" ?>
     <d:resourcetype/>
     <oc:id/>
     <oc:size/>
+    <oc:checksums/>
   </d:prop>
 </d:propfind>
 """
@@ -44,6 +45,7 @@ class RemoteItem:
     file_id: str | None = None
     size: int = 0
     mtime: float = 0.0
+    checksum: str | None = None
 
 
 @dataclass
@@ -421,6 +423,18 @@ class OwnCloudWebDAVClient:
                 except Exception:
                     mtime = 0.0
 
+            checksum: str | None = None
+            checksums_el = prop_el.find("oc:checksums", NS)
+            if checksums_el is not None:
+                cs_parts: list[str] = []
+                for cs_el in checksums_el.findall("oc:checksum", NS):
+                    if cs_el.text and cs_el.text.strip():
+                        cs_parts.append(cs_el.text.strip())
+                if not cs_parts and checksums_el.text and checksums_el.text.strip():
+                    cs_parts.append(checksums_el.text.strip())
+                if cs_parts:
+                    checksum = " ".join(cs_parts)
+
             results.append(
                 RemoteItem(
                     rel_path=rel_path,
@@ -429,6 +443,7 @@ class OwnCloudWebDAVClient:
                     file_id=file_id,
                     size=size,
                     mtime=mtime,
+                    checksum=checksum,
                 )
             )
         return results

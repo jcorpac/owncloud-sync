@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import logging
 import os
 import shutil
 import threading
 import time
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,6 +26,7 @@ class SyncStats:
     pruned_unchanged_dirs: int = 0
     files_downloaded: int = 0
     files_uploaded: int = 0
+    files_linked_existing: int = 0
     remote_deletes_applied_locally: int = 0
     local_deletes_pushed_remotely: int = 0
     conflicts_resolved: int = 0
@@ -220,21 +223,39 @@ class SyncEngine:
                 stored is None
                 or self._is_locally_modified(stat.st_mtime, stat.st_size, stored)
             )
-            # If the existing file already matches remote mtime & size on initial sync, just record state
-            if (
-                stored is None
-                and stat.st_size == remote_item.size
-                and abs(stat.st_mtime - remote_item.mtime) < 2.0
-            ):
-                self.state.upsert(
-                    remote_item.rel_path,
-                    is_dir=False,
-                    remote_etag=remote_item.etag,
-                    remote_file_id=remote_item.file_id,
-                    local_mtime=stat.st_mtime,
-                    local_size=stat.st_size,
+            # When reconnecting to a non-empty folder (stored is None) or when an ETag changed,
+            # check if the local file already has identical content (via oc:checksums or size+mtime).
+            if stat.st_size == remote_item.size:
+                checksum_match = self._local_file_matches_remote_checksum(
+                    local_file, remote_item.checksum
                 )
-                return
+                is_identical = (
+                    checksum_match
+                    if checksum_match is not None
+                    else (stored is None and abs(stat.st_mtime - remote_item.mtime) < 2.0)
+                )
+                if is_identical:
+                    if remote_item.mtime > 0 and abs(stat.st_mtime - remote_item.mtime) >= 2.0:
+                        self.suppress_local_path(remote_item.rel_path)
+                        try:
+                            os.utime(local_file, (remote_item.mtime, remote_item.mtime))
+                            stat = local_file.stat()
+                        except OSError:
+                            pass
+                    self.state.upsert(
+                        remote_item.rel_path,
+                        is_dir=False,
+                        remote_etag=remote_item.etag,
+                        remote_file_id=remote_item.file_id,
+                        local_mtime=stat.st_mtime,
+                        local_size=stat.st_size,
+                    )
+                    self.stats.files_linked_existing += 1
+                    logger.info(
+                        "Linked existing identical local file without transfer: %s",
+                        remote_item.rel_path,
+                    )
+                    return
 
             if local_changed:
                 self._resolve_conflict(remote_item, local_file)
@@ -242,6 +263,60 @@ class SyncEngine:
 
         # Download remote file to local
         self._download_remote_file(remote_item, local_file)
+
+    @staticmethod
+    def parse_remote_checksums(checksum_str: str | None) -> dict[str, str]:
+        """Parses ownCloud/oCIS '<oc:checksum>SHA1:hex MD5:hex ADLER32:hex</oc:checksum>' into {algo: hex}."""
+        if not checksum_str:
+            return {}
+        parsed: dict[str, str] = {}
+        for token in checksum_str.strip().split():
+            if ":" not in token:
+                continue
+            algo, digest = token.split(":", 1)
+            algo_clean = algo.strip().lower()
+            digest_clean = digest.strip().lower()
+            if algo_clean and digest_clean:
+                parsed[algo_clean] = digest_clean
+        return parsed
+
+    @classmethod
+    def _local_file_matches_remote_checksum(
+        cls, local_file: Path, remote_checksum_str: str | None
+    ) -> bool | None:
+        """
+        Compares a local file against ownCloud/oCIS remote checksums (SHA256, SHA1, MD5, ADLER32).
+        Returns True if identical, False if content differs, or None if no supported checksum is available.
+        """
+        checksums = cls.parse_remote_checksums(remote_checksum_str)
+        if not checksums:
+            return None
+
+        for algo in ("sha256", "sha1", "md5"):
+            if algo in checksums:
+                expected = checksums[algo]
+                hasher = hashlib.new(algo)
+                try:
+                    with open(local_file, "rb") as f:
+                        while chunk := f.read(1024 * 256):
+                            hasher.update(chunk)
+                except OSError:
+                    return None
+                return hasher.hexdigest().lower() == expected
+
+        if "adler32" in checksums:
+            expected = checksums["adler32"].lstrip("0") or "0"
+            adler = 1
+            try:
+                with open(local_file, "rb") as f:
+                    while chunk := f.read(1024 * 256):
+                        adler = zlib.adler32(chunk, adler)
+            except OSError:
+                return None
+            actual = f"{adler & 0xFFFFFFFF:08x}".lstrip("0") or "0"
+            return actual.lower() == expected
+
+        return None
 
     def _resolve_conflict(self, remote_item: RemoteItem, local_file: Path) -> None:
         self.stats.conflicts_resolved += 1

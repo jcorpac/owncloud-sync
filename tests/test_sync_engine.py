@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import tempfile
 import unittest
@@ -111,6 +112,7 @@ class FakeOwnCloudWebDAVClient(OwnCloudWebDAVClient):
             etag=node.etag,
             size=len(node.content),
             mtime=node.mtime,
+            checksum=None if node.is_dir else f"SHA1:{hashlib.sha1(node.content).hexdigest()}",
         )
 
     def propfind_depth1(self, rel_path: str = "/") -> tuple[RemoteItem, list[RemoteItem]]:
@@ -123,6 +125,7 @@ class FakeOwnCloudWebDAVClient(OwnCloudWebDAVClient):
             etag=node.etag,
             size=len(node.content),
             mtime=node.mtime,
+            checksum=None if node.is_dir else f"SHA1:{hashlib.sha1(node.content).hexdigest()}",
         )
         children = [
             RemoteItem(
@@ -131,6 +134,7 @@ class FakeOwnCloudWebDAVClient(OwnCloudWebDAVClient):
                 etag=c.etag,
                 size=len(c.content),
                 mtime=c.mtime,
+                checksum=None if c.is_dir else f"SHA1:{hashlib.sha1(c.content).hexdigest()}",
             )
             for c in node.children.values()
         ]

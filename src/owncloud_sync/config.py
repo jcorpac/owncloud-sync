@@ -20,6 +20,7 @@ DEFAULT_IGNORE_PATTERNS = [
     ".space/*",
     ".owncloudsync.log*",
     "._sync_*.db*",
+    ".sync_*.db*",
     ".csync_journal.db*",
     ".DS_Store",
     "Thumbs.db",

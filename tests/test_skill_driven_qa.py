@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -8,6 +9,7 @@ import tomllib
 import unittest
 import urllib.error
 import urllib.request
+import zlib
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -15,7 +17,7 @@ from owncloud_sync.config import SyncConfig
 from owncloud_sync.engine import SyncEngine
 from owncloud_sync.push_listener import ServerPushListener, WebhookAndHealthServer
 from owncloud_sync.state import StateDB
-from owncloud_sync.webdav import OwnCloudWebDAVClient, ServerCapabilities
+from owncloud_sync.webdav import OwnCloudWebDAVClient, RemoteItem, ServerCapabilities
 from test_sync_engine import FakeOwnCloudWebDAVClient
 
 
@@ -708,6 +710,194 @@ class SkillDrivenQATest(unittest.TestCase):
         fake_ws.send.assert_any_call(self.config.password)
         self.assertEqual(events, ["notify_file"])
         fake_ws.close.assert_called_once()
+
+    # =========================================================================
+    # 7. Non-Empty Pre-Synced Folder Reconnection & Checksum Verification Tests
+    # =========================================================================
+
+    def test_reconnect_non_empty_folder_links_identical_files_and_handles_conflicts_and_extras(self) -> None:
+        """
+        Verify reconnecting a fresh StateDB to a non-empty, previously synced local folder:
+        1. Identical content with drifted mtime (/Engineering/Backend/api.py) is linked via
+           remote checksum without downloading or uploading, and its local mtime is normalized.
+        2. Same size + same mtime but DIFFERENT content (/Engineering/Frontend/app.ts) is
+           detected via checksum mismatch and resolved as a conflict (preserving both copies).
+        3. Identical content + identical mtime (/Finance/Reports/annual.xlsx) is linked without
+           downloading or uploading.
+        4. Remote-only file (/Marketing/2026/Q4/deck.pptx) is downloaded.
+        5. Local-only file (/LocalOnly/notes.txt) is uploaded during reconcile_local_untracked().
+        6. Leftover desktop client journals (.sync_*.db*) are ignored and never uploaded.
+        7. Subsequent sync_from_remote() performs 1 Depth:0 check and 0 Depth:1 scans.
+        """
+        # 1. Pre-populate /Engineering/Backend/api.py with identical content but drifted mtime (+3600s)
+        api_local = self.local_dir / "Engineering" / "Backend" / "api.py"
+        api_local.parent.mkdir(parents=True, exist_ok=True)
+        api_local.write_bytes(b"print('v1')")
+        remote_api_mtime = self.client.nodes["/Engineering/Backend/api.py"].mtime
+        os.utime(api_local, (remote_api_mtime + 3600.0, remote_api_mtime + 3600.0))
+
+        # 2. Pre-populate /Engineering/Frontend/app.ts with SAME size (17B) & SAME mtime, but DIFFERENT content
+        app_local = self.local_dir / "Engineering" / "Frontend" / "app.ts"
+        app_local.parent.mkdir(parents=True, exist_ok=True)
+        app_local.write_bytes(b"console.log('v2')")
+        remote_app_mtime = self.client.nodes["/Engineering/Frontend/app.ts"].mtime
+        os.utime(app_local, (remote_app_mtime, remote_app_mtime))
+
+        # 3. Pre-populate /Finance/Reports/annual.xlsx with identical content & identical mtime
+        annual_local = self.local_dir / "Finance" / "Reports" / "annual.xlsx"
+        annual_local.parent.mkdir(parents=True, exist_ok=True)
+        annual_local.write_bytes(b"numbers-v1")
+        remote_annual_mtime = self.client.nodes["/Finance/Reports/annual.xlsx"].mtime
+        os.utime(annual_local, (remote_annual_mtime, remote_annual_mtime))
+
+        # 4. Pre-populate a local-only file (/LocalOnly/notes.txt)
+        notes_local = self.local_dir / "LocalOnly" / "notes.txt"
+        notes_local.parent.mkdir(parents=True, exist_ok=True)
+        notes_local.write_bytes(b"offline local notes")
+
+        # 5. Pre-populate leftover ownCloud desktop client sync journal files (.sync_*.db*)
+        (self.local_dir / ".sync_abcd1234.db").write_bytes(b"sqlite-journal")
+        (self.local_dir / ".sync_abcd1234.db-shm").write_bytes(b"sqlite-shm")
+        (self.local_dir / ".sync_abcd1234.db-wal").write_bytes(b"sqlite-wal")
+
+        # Run initial remote reconciliation followed by untracked local reconciliation
+        self.engine.sync_from_remote()
+        self.engine.reconcile_local_untracked()
+
+        # Verify api.py and annual.xlsx were linked in-place without downloading or uploading
+        self.assertEqual(self.engine.stats.files_linked_existing, 2)
+        self.assertAlmostEqual(api_local.stat().st_mtime, remote_api_mtime, delta=1.0)
+
+        # Verify app.ts checksum mismatch triggered conflict resolution (keep_both)
+        self.assertEqual(self.engine.stats.conflicts_resolved, 1)
+        self.assertEqual(app_local.read_bytes(), b"console.log('v1')")
+        conflict_files = list(app_local.parent.glob("app (conflict *).ts"))
+        self.assertEqual(len(conflict_files), 1)
+        self.assertEqual(conflict_files[0].read_bytes(), b"console.log('v2')")
+
+        # Verify deck.pptx (remote-only) and app.ts (conflict winner) were the only 2 downloads
+        self.assertEqual(self.engine.stats.files_downloaded, 2)
+        self.assertEqual(
+            (self.local_dir / "Marketing" / "2026" / "Q4" / "deck.pptx").read_bytes(),
+            b"slides-v1",
+        )
+
+        # Verify LocalOnly/notes.txt and the conflict copy were uploaded, while .sync_*.db* were ignored
+        self.assertIn("/LocalOnly/notes.txt", self.client.nodes)
+        self.assertEqual(self.client.nodes["/LocalOnly/notes.txt"].content, b"offline local notes")
+        self.assertNotIn("/.sync_abcd1234.db", self.client.nodes)
+        self.assertNotIn("/.sync_abcd1234.db-shm", self.client.nodes)
+        self.assertNotIn("/.sync_abcd1234.db-wal", self.client.nodes)
+
+        # Verify zero-churn invariant on the next remote check
+        before_d0 = self.client.depth0_requests
+        before_d1 = self.client.depth1_requests
+        changed = self.engine.sync_from_remote()
+        self.assertFalse(changed)
+        self.assertEqual(self.client.depth0_requests, before_d0 + 1)
+        self.assertEqual(self.client.depth1_requests, before_d1)
+
+    def test_checksum_algorithms_sha256_sha1_md5_adler32_fallback_and_xml_parsing(self) -> None:
+        """
+        Verify PROPFIND <oc:checksums> XML parsing, all 4 checksum algorithms
+        (SHA256, SHA1, MD5, ADLER32 including leading-zero-stripped hex), and
+        size+mtime fallback when a server provides no checksums.
+        """
+        payload = b"a"  # adler32(b"a") == 0x00620001 (has leading zeroes in 8-hex-digit representation)
+        sha256_hex = hashlib.sha256(payload).hexdigest()
+        sha1_hex = hashlib.sha1(payload).hexdigest()
+        md5_hex = hashlib.md5(payload).hexdigest()
+        adler_padded = f"{zlib.adler32(payload) & 0xFFFFFFFF:08x}"
+        adler_unpadded = f"{zlib.adler32(payload) & 0xFFFFFFFF:x}"
+        self.assertTrue(adler_padded.startswith("00"))
+
+        # 1. Verify PROPFIND XML parsing of <oc:checksums><oc:checksum>...</oc:checksum></oc:checksums>
+        xml_body = f"""<?xml version="1.0"?>
+        <d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+          <d:response>
+            <d:href>/remote.php/dav/files/nasuser/doc.txt</d:href>
+            <d:propstat>
+              <d:prop>
+                <d:getetag>"etag-doc-1"</d:getetag>
+                <d:getcontentlength>1</d:getcontentlength>
+                <d:getlastmodified>Tue, 14 Nov 2023 22:13:20 GMT</d:getlastmodified>
+                <oc:id>file-doc-1</oc:id>
+                <oc:permissions>RGDNVW</oc:permissions>
+                <oc:checksums>
+                  <oc:checksum>SHA256:{sha256_hex} SHA1:{sha1_hex}</oc:checksum>
+                  <oc:checksum>MD5:{md5_hex} ADLER32:{adler_padded}</oc:checksum>
+                </oc:checksums>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+          </d:response>
+        </d:multistatus>"""
+
+        real_client = OwnCloudWebDAVClient(self.config)
+        items = real_client._parse_propfind_xml(xml_body, "/doc.txt")
+        self.assertEqual(len(items), 1)
+        self.assertIsNotNone(items[0].checksum)
+        parsed_map = SyncEngine.parse_remote_checksums(items[0].checksum)
+        self.assertEqual(parsed_map["sha256"], sha256_hex)
+        self.assertEqual(parsed_map["sha1"], sha1_hex)
+        self.assertEqual(parsed_map["md5"], md5_hex)
+        self.assertEqual(parsed_map["adler32"], adler_padded)
+
+        # 2. Verify _local_file_matches_remote_checksum across each algorithm + mismatch + None
+        sample_file = self.local_dir / "sample.bin"
+        sample_file.parent.mkdir(parents=True, exist_ok=True)
+        sample_file.write_bytes(payload)
+
+        self.assertTrue(
+            SyncEngine._local_file_matches_remote_checksum(sample_file, f"SHA256:{sha256_hex}")
+        )
+        self.assertFalse(
+            SyncEngine._local_file_matches_remote_checksum(sample_file, f"SHA256:{'0' * 64}")
+        )
+        self.assertTrue(
+            SyncEngine._local_file_matches_remote_checksum(sample_file, f"SHA1:{sha1_hex}")
+        )
+        self.assertFalse(
+            SyncEngine._local_file_matches_remote_checksum(sample_file, f"SHA1:{'0' * 40}")
+        )
+        self.assertTrue(
+            SyncEngine._local_file_matches_remote_checksum(sample_file, f"MD5:{md5_hex}")
+        )
+        self.assertFalse(
+            SyncEngine._local_file_matches_remote_checksum(sample_file, f"MD5:{'0' * 32}")
+        )
+        self.assertTrue(
+            SyncEngine._local_file_matches_remote_checksum(sample_file, f"ADLER32:{adler_padded}")
+        )
+        self.assertTrue(
+            SyncEngine._local_file_matches_remote_checksum(sample_file, f"ADLER32:{adler_unpadded}")
+        )
+        self.assertFalse(
+            SyncEngine._local_file_matches_remote_checksum(sample_file, "ADLER32:deadbeef")
+        )
+        self.assertIsNone(SyncEngine._local_file_matches_remote_checksum(sample_file, None))
+        self.assertIsNone(
+            SyncEngine._local_file_matches_remote_checksum(sample_file, "UNKNOWN:123456")
+        )
+
+        # 3. Verify fallback size + mtime matching when server omits <oc:checksums> (checksum=None)
+        no_cksum_local = self.local_dir / "no_cksum.txt"
+        no_cksum_local.write_bytes(b"fallback-ok")
+        os.utime(no_cksum_local, (1700000500.0, 1700000500.0))
+
+        remote_no_cksum = RemoteItem(
+            rel_path="/no_cksum.txt",
+            is_dir=False,
+            etag='"etag-no-cksum"',
+            file_id="id-no-cksum",
+            size=len(b"fallback-ok"),
+            mtime=1700000500.0,
+            checksum=None,
+        )
+        before_linked = self.engine.stats.files_linked_existing
+        self.engine._reconcile_remote_file(remote_no_cksum, None)
+        self.assertEqual(self.engine.stats.files_linked_existing, before_linked + 1)
+        self.assertIsNotNone(self.state.get("/no_cksum.txt"))
 
 
 if __name__ == "__main__":
