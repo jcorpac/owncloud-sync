@@ -32,3 +32,7 @@ Thumbs.db
 #recycle/
 .vscode/
 .idea/
+
+# Local Agent Customizations
+.agents/
+
