@@ -57,7 +57,7 @@ class SyncConfig:
 
     # Local webhook / healthcheck server settings
     webhook_host: str = "0.0.0.0"
-    webhook_port: int = 8080
+    webhook_port: int = 18080
     webhook_secret: str | None = field(default=None, repr=False)
 
     # TLS verification
@@ -110,7 +110,7 @@ class SyncConfig:
             enable_server_push=os.environ.get("SYNC_ENABLE_SERVER_PUSH", "true").lower() in {"1", "true", "yes"},
             push_endpoint_override=os.environ.get("SYNC_PUSH_ENDPOINT_OVERRIDE", "").strip() or None,
             webhook_host=os.environ.get("SYNC_WEBHOOK_HOST", "0.0.0.0"),
-            webhook_port=int(os.environ.get("SYNC_WEBHOOK_PORT", "8080")),
+            webhook_port=int(os.environ.get("SYNC_WEBHOOK_PORT", "18080")),
             webhook_secret=os.environ.get("SYNC_WEBHOOK_SECRET", "").strip() or None,
             verify_tls=os.environ.get("OWNCLOUD_VERIFY_TLS", "true").lower() in {"1", "true", "yes"},
             request_timeout_sec=float(os.environ.get("OWNCLOUD_TIMEOUT_SEC", "60")),

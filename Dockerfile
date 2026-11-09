@@ -4,7 +4,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     SYNC_LOCAL_DIR=/data/sync \
     SYNC_STATE_DB=/data/state/state.db \
-    SYNC_WEBHOOK_PORT=8080
+    SYNC_WEBHOOK_PORT=18080
 
 WORKDIR /app
 
@@ -25,10 +25,10 @@ COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh && chmod +x /usr/local/bin/docker-entrypoint.sh
 
 VOLUME ["/data/sync", "/data/state"]
-EXPOSE 8080
+EXPOSE 18080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8080/health || exit 1
+    CMD curl -fsS "http://127.0.0.1:${SYNC_WEBHOOK_PORT:-18080}/health" || exit 1
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["owncloud-smart-sync"]

@@ -82,7 +82,7 @@ Synology DSM defaults `fs.inotify.max_user_watches` to `8192`. If your ownCloud 
 Once running, inspect live churn-reduction metrics from your Synology NAS or LAN:
 
 ```bash
-curl http://localhost:8080/stats
+curl http://localhost:18080/stats
 ```
 
 Example response:
@@ -108,5 +108,5 @@ Notice `skipped_unchanged_roots: 119` out of `120` checks—meaning 119 checks c
 
 To trigger an immediate remote check from any external script or webhook:
 ```bash
-curl -X POST http://localhost:8080/notify
+curl -X POST http://localhost:18080/notify
 ```

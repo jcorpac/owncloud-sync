@@ -202,6 +202,36 @@ class SkillDrivenQATest(unittest.TestCase):
         self.assertIn("OWNCLOUD_URL=https://cloud.example.com", env_example)
         self.assertIn("OWNCLOUD_USERNAME=your_username", env_example)
         self.assertIn("OWNCLOUD_PASSWORD=your_password_or_app_token", env_example)
+        self.assertIn("SYNC_WEBHOOK_PORT=18080", env_example)
+
+    def test_webhook_port_default_18080_and_consistent_container_config(self) -> None:
+        """
+        Verify SYNC_WEBHOOK_PORT defaults to 18080 (avoiding Synology NAS port 8080 conflicts),
+        supports custom overrides via SyncConfig.from_env(), and is consistently parameterized
+        across Dockerfile and docker-compose.yml.
+        """
+        self.assertEqual(self.config.webhook_port, 18080)
+
+        base_env = {
+            "OWNCLOUD_URL": "https://cloud.example.com",
+            "OWNCLOUD_USERNAME": "alice",
+            "OWNCLOUD_PASSWORD": "pw",
+        }
+        with patch.dict(os.environ, base_env, clear=True):
+            cfg_default = SyncConfig.from_env()
+            self.assertEqual(cfg_default.webhook_port, 18080)
+
+        with patch.dict(os.environ, {**base_env, "SYNC_WEBHOOK_PORT": "28080"}, clear=True):
+            cfg_custom = SyncConfig.from_env()
+            self.assertEqual(cfg_custom.webhook_port, 28080)
+
+        compose_text = (PROJECT_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        self.assertIn('"${SYNC_WEBHOOK_PORT:-18080}:${SYNC_WEBHOOK_PORT:-18080}"', compose_text)
+
+        dockerfile_text = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("SYNC_WEBHOOK_PORT=18080", dockerfile_text)
+        self.assertIn("EXPOSE 18080", dockerfile_text)
+        self.assertIn("http://127.0.0.1:${SYNC_WEBHOOK_PORT:-18080}/health", dockerfile_text)
 
     # =========================================================================
     # 3. Python Dependency Management Audit (`managing-python-dependencies` skill)
