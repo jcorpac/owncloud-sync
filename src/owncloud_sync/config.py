@@ -4,7 +4,7 @@ import fnmatch
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 
 DEFAULT_IGNORE_PATTERNS = [
@@ -71,24 +71,78 @@ class SyncConfig:
 
     ignore_patterns: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORE_PATTERNS))
 
+    @staticmethod
+    def _parse_raw_dotenv(dotenv_path: Path | None = None) -> dict[str, str]:
+        """
+        Reads a .env file literally without expanding '$VAR' placeholders.
+        This prevents Docker Compose or shell variable interpolation from corrupting
+        ownCloud Infinite Scale (oCIS) Space URLs (which contain '$') or passwords containing '$'.
+        """
+        candidates: list[Path] = []
+        if dotenv_path is not None:
+            candidates.append(dotenv_path)
+        env_override = os.environ.get("SYNC_DOTENV_PATH", "").strip()
+        if env_override:
+            candidates.append(Path(env_override))
+        candidates.append(Path("/app/.env"))
+        candidates.append(Path(".env"))
+
+        raw_vars: dict[str, str] = {}
+        for path in candidates:
+            try:
+                if not path.is_file():
+                    continue
+                for raw_line in path.read_text(encoding="utf-8").splitlines():
+                    line = raw_line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    if line.startswith("export "):
+                        line = line[len("export ") :].strip()
+                    key, val = line.split("=", 1)
+                    key = key.strip()
+                    val = val.strip()
+                    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                        val = val[1:-1]
+                    # Also Collapse Docker Compose escaped '$$' into literal '$'
+                    val = val.replace("$$", "$")
+                    raw_vars[key] = val
+                break
+            except OSError:
+                continue
+        return raw_vars
+
     @classmethod
-    def from_env(cls) -> SyncConfig:
-        url = os.environ.get("OWNCLOUD_URL", "").strip()
-        username = os.environ.get("OWNCLOUD_USERNAME", "").strip()
-        password = os.environ.get("OWNCLOUD_PASSWORD", "")
+    def from_env(cls, dotenv_path: Path | None = None) -> SyncConfig:
+        raw_dotenv = cls._parse_raw_dotenv(dotenv_path)
+
+        def _get(key: str, default: str = "") -> str:
+            # Prefer the literal un-interpolated value from .env if present and os.environ was missing or mangled '$'
+            env_val = os.environ.get(key)
+            raw_val = raw_dotenv.get(key)
+            if raw_val is not None and ("$" in raw_val or not env_val):
+                return raw_val
+            if env_val is not None:
+                return env_val.replace("$$", "$")
+            if raw_val is not None:
+                return raw_val
+            return default
+
+        url = _get("OWNCLOUD_URL", "").strip()
+        username = _get("OWNCLOUD_USERNAME", "").strip()
+        password = _get("OWNCLOUD_PASSWORD", "")
 
         if not url or not username or not password:
             raise ValueError(
                 "OWNCLOUD_URL, OWNCLOUD_USERNAME, and OWNCLOUD_PASSWORD environment variables are required."
             )
 
-        local_dir = Path(os.environ.get("SYNC_LOCAL_DIR", "/data/sync")).resolve()
-        state_db_path = Path(os.environ.get("SYNC_STATE_DB", "/data/state/state.db")).resolve()
-        remote_subpath = os.environ.get("OWNCLOUD_REMOTE_PATH", "/").strip() or "/"
+        local_dir = Path(_get("SYNC_LOCAL_DIR", "/data/sync")).resolve()
+        state_db_path = Path(_get("SYNC_STATE_DB", "/data/state/state.db")).resolve()
+        remote_subpath = _get("OWNCLOUD_REMOTE_PATH", "/").strip() or "/"
 
         extra_ignores = [
             p.strip()
-            for p in os.environ.get("SYNC_IGNORE_PATTERNS", "").split(",")
+            for p in _get("SYNC_IGNORE_PATTERNS", "").split(",")
             if p.strip()
         ]
         patterns = list(DEFAULT_IGNORE_PATTERNS)
@@ -96,7 +150,7 @@ class SyncConfig:
             if pat not in patterns:
                 patterns.append(pat)
 
-        conflict_policy = os.environ.get("SYNC_CONFLICT_POLICY", "keep_both").strip().lower()
+        conflict_policy = _get("SYNC_CONFLICT_POLICY", "keep_both").strip().lower()
         if conflict_policy not in {"keep_both", "remote_wins", "local_wins"}:
             raise ValueError(
                 f"Invalid SYNC_CONFLICT_POLICY={conflict_policy!r}; must be 'keep_both', 'remote_wins', or 'local_wins'."
@@ -109,16 +163,16 @@ class SyncConfig:
             local_dir=local_dir,
             state_db_path=state_db_path,
             remote_subpath=cls.normalize_rel_path(remote_subpath),
-            root_check_interval_sec=float(os.environ.get("SYNC_ROOT_CHECK_INTERVAL_SEC", "30")),
-            local_debounce_sec=float(os.environ.get("SYNC_LOCAL_DEBOUNCE_SEC", "2.0")),
+            root_check_interval_sec=float(_get("SYNC_ROOT_CHECK_INTERVAL_SEC", "30")),
+            local_debounce_sec=float(_get("SYNC_LOCAL_DEBOUNCE_SEC", "2.0")),
             conflict_policy=conflict_policy,
-            enable_server_push=os.environ.get("SYNC_ENABLE_SERVER_PUSH", "true").lower() in {"1", "true", "yes"},
-            push_endpoint_override=os.environ.get("SYNC_PUSH_ENDPOINT_OVERRIDE", "").strip() or None,
-            webhook_host=os.environ.get("SYNC_WEBHOOK_HOST", "0.0.0.0"),
-            webhook_port=int(os.environ.get("SYNC_WEBHOOK_PORT", "18080")),
-            webhook_secret=os.environ.get("SYNC_WEBHOOK_SECRET", "").strip() or None,
-            verify_tls=os.environ.get("OWNCLOUD_VERIFY_TLS", "true").lower() in {"1", "true", "yes"},
-            request_timeout_sec=float(os.environ.get("OWNCLOUD_TIMEOUT_SEC", "60")),
+            enable_server_push=_get("SYNC_ENABLE_SERVER_PUSH", "true").lower() in {"1", "true", "yes"},
+            push_endpoint_override=_get("SYNC_PUSH_ENDPOINT_OVERRIDE", "").strip() or None,
+            webhook_host=_get("SYNC_WEBHOOK_HOST", "0.0.0.0"),
+            webhook_port=int(_get("SYNC_WEBHOOK_PORT", "18080")),
+            webhook_secret=_get("SYNC_WEBHOOK_SECRET", "").strip() or None,
+            verify_tls=_get("OWNCLOUD_VERIFY_TLS", "true").lower() in {"1", "true", "yes"},
+            request_timeout_sec=float(_get("OWNCLOUD_TIMEOUT_SEC", "60")),
             ignore_patterns=patterns,
         )
 
@@ -174,10 +228,16 @@ class SyncConfig:
         return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
 
     def webdav_root_url(self) -> str:
-        """Returns the WebDAV root URL for the configured user/space and remote_subpath."""
-        raw = self.owncloud_url.rstrip("/")
+        """Returns the WebDAV root URL for the configured user/space and remote_subpath, safely percent-encoding '$' and special chars."""
+        raw = self.owncloud_url.strip().strip("'\"").replace("$$", "$").rstrip("/")
         if self._is_direct_dav_url(raw):
-            base_dav = raw
+            parsed = urlparse(raw)
+            encoded_path = "/".join(
+                quote(unquote(seg), safe="")
+                for seg in parsed.path.strip("/").split("/")
+                if seg
+            )
+            base_dav = f"{parsed.scheme}://{parsed.netloc}/{encoded_path}".rstrip("/")
         else:
             encoded_user = quote(self.username, safe="")
             base_dav = f"{raw}/remote.php/dav/files/{encoded_user}"

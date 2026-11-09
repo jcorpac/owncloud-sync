@@ -13,6 +13,8 @@ services:
       - SYNC_LOCAL_DIR=/data/sync
       - SYNC_STATE_DB=/data/state/state.db
     volumes:
+      # Mount .env read-only so Python reads raw URLs/passwords without Docker '$' variable stripping:
+      - ./.env:/app/.env:ro
       # Map your Synology NAS shared folder here:
       - ${NAS_SYNC_PATH:-/volume1/owncloud}:/data/sync:rw
       # Persistent SQLite ETag database (keeps folder ETags across container restarts):
