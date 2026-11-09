@@ -184,6 +184,7 @@ class WebhookAndHealthServer:
                         "pruned_unchanged_dirs": st.pruned_unchanged_dirs,
                         "files_downloaded": st.files_downloaded,
                         "files_uploaded": st.files_uploaded,
+                        "files_linked_existing": st.files_linked_existing,
                         "remote_deletes_applied_locally": st.remote_deletes_applied_locally,
                         "local_deletes_pushed_remotely": st.local_deletes_pushed_remotely,
                         "conflicts_resolved": st.conflicts_resolved,

@@ -44,6 +44,15 @@ class SyncDaemon:
         logger.info("Remote ownCloud path : %s", self.config.remote_subpath)
         logger.info("State DB             : %s", self.config.state_db_path)
 
+        # Start health/webhook HTTP server immediately so Docker HEALTHCHECK and /stats
+        # work while initial endpoint discovery and initial folder sync are running.
+        self._http_server = WebhookAndHealthServer(
+            self.config,
+            self.engine,
+            on_trigger=self.trigger_remote_check,
+        )
+        self._http_server.start()
+
         caps = self.client.discover_endpoints()
         logger.info(
             "Connected to %s %s",
@@ -62,14 +71,6 @@ class SyncDaemon:
 
         # Start local inotify watcher
         self.watcher.start()
-
-        # Start health/webhook HTTP server
-        self._http_server = WebhookAndHealthServer(
-            self.config,
-            self.engine,
-            on_trigger=self.trigger_remote_check,
-        )
-        self._http_server.start()
 
         # Start remote server push listener (if supported by server)
         self._push_listener = ServerPushListener(

@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 from owncloud_sync.config import SyncConfig
 from owncloud_sync.engine import SyncEngine
+from owncloud_sync.main import SyncDaemon
 from owncloud_sync.push_listener import ServerPushListener, WebhookAndHealthServer
 from owncloud_sync.state import StateDB
 from owncloud_sync.webdav import OwnCloudWebDAVClient, RemoteItem, ServerCapabilities
@@ -636,6 +637,7 @@ class SkillDrivenQATest(unittest.TestCase):
                 self.assertNotIn("my_webhook_secret_token_456", raw_stats)
                 stats_data = json.loads(raw_stats)
                 self.assertEqual(stats_data["files_downloaded"], 4)
+                self.assertIn("files_linked_existing", stats_data)
 
             # 3. POST /notify without secret -> 401 Unauthorized
             req_unauth = urllib.request.Request(f"{base_url}/notify", method="POST")
@@ -898,6 +900,76 @@ class SkillDrivenQATest(unittest.TestCase):
         self.engine._reconcile_remote_file(remote_no_cksum, None)
         self.assertEqual(self.engine.stats.files_linked_existing, before_linked + 1)
         self.assertIsNotNone(self.state.get("/no_cksum.txt"))
+
+    def test_sync_daemon_starts_http_server_before_initial_sync_and_exposes_files_linked_existing(self) -> None:
+        """
+        Verify SyncDaemon.run() starts WebhookAndHealthServer BEFORE discover_endpoints(),
+        sync_from_remote(), and reconcile_local_untracked() so /health and /stats are reachable
+        while initial sync of a pre-populated folder is still in progress.
+        """
+        # Pre-populate one existing file so files_linked_existing increments during initial sync
+        api_local = self.local_dir / "Engineering" / "Backend" / "api.py"
+        api_local.parent.mkdir(parents=True, exist_ok=True)
+        api_local.write_bytes(b"print('v1')")
+
+        daemon_cfg = SyncConfig(
+            owncloud_url="https://owncloud.example.com",
+            username="nasuser",
+            password="super_secret_password_123",
+            local_dir=self.local_dir,
+            state_db_path=self.local_dir.parent / "daemon_state" / "state.db",
+            webhook_host="127.0.0.1",
+            webhook_port=0,  # ephemeral port
+        )
+        daemon = SyncDaemon(daemon_cfg)
+        daemon.client = self.client
+        daemon.engine = SyncEngine(daemon_cfg, daemon.state, self.client)
+
+        health_status_during_sync: list[int] = []
+        stats_during_sync: list[dict] = []
+
+        orig_sync_from_remote = daemon.engine.sync_from_remote
+
+        def wrapped_sync_from_remote() -> bool:
+            # Verify HTTP server is already started and serving /health BEFORE initial sync finishes
+            assert daemon._http_server is not None
+            assert daemon._http_server._server is not None
+            port = daemon._http_server._server.server_port
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
+                health_status_during_sync.append(resp.status)
+
+            result = orig_sync_from_remote()
+
+            # Query /stats right after sync_from_remote (while still inside initial startup)
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/stats", timeout=5) as resp:
+                stats_during_sync.append(json.loads(resp.read().decode("utf-8")))
+
+            # Signal daemon to stop after initial startup completes so run() exits cleanly
+            daemon._stop_event.set()
+            daemon._remote_wake_event.set()
+            return result
+
+        with (
+            patch.object(
+                daemon.client,
+                "discover_endpoints",
+                return_value=ServerCapabilities(server_product="oCIS", version_string="5.0"),
+            ),
+            patch.object(daemon.engine, "sync_from_remote", side_effect=wrapped_sync_from_remote),
+            patch.object(daemon.watcher, "start"),
+            patch.object(daemon.watcher, "stop"),
+        ):
+            try:
+                daemon.run()
+            finally:
+                if daemon._http_server:
+                    daemon._http_server.stop()
+                daemon.state.close()
+
+        self.assertEqual(health_status_during_sync, [200])
+        self.assertEqual(len(stats_during_sync), 1)
+        self.assertEqual(stats_during_sync[0]["files_linked_existing"], 1)
+        self.assertEqual(stats_during_sync[0]["files_downloaded"], 3)
 
 
 if __name__ == "__main__":
