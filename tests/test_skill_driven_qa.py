@@ -284,6 +284,77 @@ class SkillDrivenQATest(unittest.TestCase):
         )
         self.assertEqual(rel, "/report.pdf")
 
+    def test_ocis_dav_spaces_url_handling_and_href_matching(self) -> None:
+        """
+        Verify ownCloud Infinite Scale (oCIS) Space WebDAV URLs (/dav/spaces/<id>)
+        are preserved directly without appending /remote.php/dav/files/<username>,
+        extract server_base_url() properly, and decode <d:href> with or without /remote.php.
+        """
+        ocis_url = (
+            "https://ocis.example.com/dav/spaces/"
+            "11111111-2222-3333-4444-555555555555-e5f6-7890-abcd-ef1234567890"
+        )
+        cfg = SyncConfig(
+            owncloud_url=ocis_url,
+            username="nasuser",
+            password="pw",
+            local_dir=self.local_dir,
+            state_db_path=self.state_db_path,
+        )
+        self.assertTrue(SyncConfig._is_direct_dav_url(ocis_url))
+        self.assertEqual(cfg.server_base_url(), "https://ocis.example.com")
+        self.assertEqual(cfg.webdav_root_url(), ocis_url)
+
+        dav_client = OwnCloudWebDAVClient(cfg)
+        self.assertEqual(dav_client._url_for("/"), ocis_url + "/")
+        self.assertEqual(
+            dav_client._url_for("/Documents/plan.md"),
+            f"{ocis_url}/Documents/plan.md",
+        )
+
+        # Match <d:href> both without and with /remote.php prefix
+        space_path = "/dav/spaces/11111111-2222-3333-4444-555555555555-e5f6-7890-abcd-ef1234567890"
+        self.assertEqual(dav_client._href_to_rel_path(space_path + "/", "/"), "/")
+        self.assertEqual(
+            dav_client._href_to_rel_path(f"{space_path}/Documents/plan.md", "/"),
+            "/Documents/plan.md",
+        )
+        self.assertEqual(
+            dav_client._href_to_rel_path(f"/remote.php{space_path}/Documents/plan.md", "/"),
+            "/Documents/plan.md",
+        )
+
+    def test_ocis_dot_space_and_owncloud_sync_journals_are_ignored(self) -> None:
+        """
+        Verify oCIS .space metadata directory and desktop sync journal files are ignored.
+        """
+        self.assertTrue(self.config.is_ignored("/.space"))
+        self.assertTrue(self.config.is_ignored("/.space/readme.md"))
+        self.assertTrue(self.config.is_ignored("/.owncloudsync.log"))
+        self.assertTrue(self.config.is_ignored("/._sync_a1b2c3.db"))
+        self.assertTrue(self.config.is_ignored("/.csync_journal.db"))
+
+    def test_reconcile_local_untracked_skips_when_remote_root_not_synced_404(self) -> None:
+        """
+        If initial sync_from_remote() fails because remote root '/' returns 404,
+        reconcile_local_untracked() must not attempt to MKCOL/PUT local files to
+        a non-existent remote endpoint.
+        """
+        # Simulate 404 on remote root '/'
+        self.client.nodes.clear()
+        local_file = self.local_dir / "LocalFolder" / "notes.txt"
+        local_file.parent.mkdir(parents=True, exist_ok=True)
+        local_file.write_bytes(b"offline-content")
+
+        self.assertFalse(self.engine.sync_from_remote())
+        self.assertIsNone(self.state.get("/"))
+
+        actions = self.engine.reconcile_local_untracked()
+        self.assertEqual(actions, 0)
+        self.assertEqual(self.client.put_requests, 0)
+        self.assertEqual(self.client.mkcol_requests, 0)
+        self.assertTrue(local_file.exists())
+
     # =========================================================================
     # 5. Webhook & Health HTTP Server Tests (/health, /stats, /notify, auth)
     # =========================================================================

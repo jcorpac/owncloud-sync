@@ -446,6 +446,11 @@ class SyncEngine:
     def reconcile_local_untracked(self) -> int:
         """One-time startup check for local files modified or added while the container was stopped."""
         with self._sync_lock:
+            if self.state.get("/") is None:
+                logger.warning(
+                    "Skipping initial local untracked reconciliation because remote root '/' has not been synced yet."
+                )
+                return 0
             affected_parents: set[str] = set()
             actions = self._scan_local_subtree("/", affected_parents)
             # Also check if any tracked path was deleted locally while offline (shallowest first)

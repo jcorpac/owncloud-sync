@@ -16,6 +16,11 @@ DEFAULT_IGNORE_PATTERNS = [
     "@tmp/*",
     ".SynologyWorkingDirectory",
     ".SynologyWorkingDirectory/*",
+    ".space",
+    ".space/*",
+    ".owncloudsync.log*",
+    "._sync_*.db*",
+    ".csync_journal.db*",
     ".DS_Store",
     "Thumbs.db",
     "desktop.ini",
@@ -149,20 +154,29 @@ class SyncConfig:
                     return True
         return False
 
+    @staticmethod
+    def _is_direct_dav_url(raw_url: str) -> bool:
+        """Returns True if raw_url already points to a WebDAV endpoint (e.g. /remote.php/..., /dav/spaces/..., /webdav)."""
+        path = urlparse(raw_url).path.rstrip("/")
+        for marker in ("/remote.php/", "/dav/spaces/", "/dav/files/", "/webdav/"):
+            if marker in (path + "/"):
+                return True
+        return path.endswith(("/dav", "/webdav"))
+
     def server_base_url(self) -> str:
-        """Extracts the ownCloud root base URL (stripping /remote.php/... if supplied in OWNCLOUD_URL)."""
+        """Extracts the ownCloud root base URL (stripping /remote.php/..., /dav/..., or /webdav/... if supplied in OWNCLOUD_URL)."""
         raw = self.owncloud_url.rstrip("/")
-        marker = "/remote.php"
-        idx = raw.find(marker)
-        if idx != -1:
-            return raw[:idx]
+        for marker in ("/remote.php", "/dav/spaces/", "/dav/files/", "/dav/", "/webdav"):
+            idx = raw.find(marker)
+            if idx != -1:
+                return raw[:idx]
         parsed = urlparse(raw)
         return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
 
     def webdav_root_url(self) -> str:
-        """Returns the WebDAV root URL for the configured user and remote_subpath."""
+        """Returns the WebDAV root URL for the configured user/space and remote_subpath."""
         raw = self.owncloud_url.rstrip("/")
-        if "/remote.php/" in raw:
+        if self._is_direct_dav_url(raw):
             base_dav = raw
         else:
             encoded_user = quote(self.username, safe="")

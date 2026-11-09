@@ -98,11 +98,12 @@ class OwnCloudWebDAVClient:
                 data=PROPFIND_BODY,
                 timeout=self.config.request_timeout_sec,
             )
-            if resp.status_code == 404 and "/remote.php/" not in self.config.owncloud_url:
+            if resp.status_code == 404 and not self.config._is_direct_dav_url(self.config.owncloud_url):
                 fallback = f"{base_server}/remote.php/webdav"
                 sub = self.config.normalize_rel_path(self.config.remote_subpath)
                 if sub != "/":
-                    fallback = f"{fallback}{sub}"
+                    encoded_sub = "/".join(quote(part, safe="") for part in sub.lstrip("/").split("/"))
+                    fallback = f"{fallback}/{encoded_sub}"
                 test_resp = self.session.request(
                     "PROPFIND",
                     fallback + "/",
@@ -350,11 +351,17 @@ class OwnCloudWebDAVClient:
     def _href_to_rel_path(self, raw_href: str, requested_rel_path: str) -> str | None:
         parsed_path = unquote(urlparse(raw_href).path).rstrip("/")
         base_decoded = unquote(self._base_dav_path).rstrip("/")
-        if parsed_path == base_decoded:
-            return "/"
-        if parsed_path.startswith(base_decoded + "/"):
-            sub = parsed_path[len(base_decoded) :]
-            return SyncConfig.normalize_rel_path(sub)
+
+        for candidate_path, candidate_base in (
+            (parsed_path, base_decoded),
+            (parsed_path.removeprefix("/remote.php"), base_decoded.removeprefix("/remote.php")),
+        ):
+            if candidate_path == candidate_base:
+                return "/"
+            if candidate_path.startswith(candidate_base + "/"):
+                sub = candidate_path[len(candidate_base) :]
+                return SyncConfig.normalize_rel_path(sub)
+
         # Fallback if server uses relative hrefs
         if raw_href.strip("/") == "":
             return requested_rel_path
