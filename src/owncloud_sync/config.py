@@ -116,11 +116,17 @@ class SyncConfig:
         raw_dotenv = cls._parse_raw_dotenv(dotenv_path)
 
         def _get(key: str, default: str = "") -> str:
-            # Prefer the literal un-interpolated value from .env if present and os.environ was missing or mangled '$'
+            # Prefer the literal un-interpolated value from .env if os.environ is missing
+            # or if os.environ is a $-mangled truncation of raw_val from Docker Compose / shell expansion.
             env_val = os.environ.get(key)
             raw_val = raw_dotenv.get(key)
-            if raw_val is not None and ("$" in raw_val or not env_val):
-                return raw_val
+            if raw_val is not None:
+                if not env_val:
+                    return raw_val
+                if "$" in raw_val and "$" not in env_val:
+                    prefix_before_dollar = raw_val.split("$", 1)[0]
+                    if prefix_before_dollar and env_val.startswith(prefix_before_dollar):
+                        return raw_val
             if env_val is not None:
                 return env_val.replace("$$", "$")
             if raw_val is not None:
@@ -219,9 +225,10 @@ class SyncConfig:
 
     def server_base_url(self) -> str:
         """Extracts the ownCloud root base URL (stripping /remote.php/..., /dav/..., or /webdav/... if supplied in OWNCLOUD_URL)."""
-        raw = self.owncloud_url.rstrip("/")
-        for marker in ("/remote.php", "/dav/spaces/", "/dav/files/", "/dav/", "/webdav"):
-            idx = raw.find(marker)
+        raw = self.owncloud_url.strip().strip("'\"").rstrip("/")
+        raw_with_slash = raw + "/"
+        for marker in ("/remote.php/", "/dav/spaces/", "/dav/files/", "/dav/", "/webdav/"):
+            idx = raw_with_slash.find(marker)
             if idx != -1:
                 return raw[:idx]
         parsed = urlparse(raw)

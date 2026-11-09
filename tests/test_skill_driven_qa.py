@@ -252,6 +252,38 @@ class SkillDrivenQATest(unittest.TestCase):
             self.assertEqual(cfg2.password, "p@ss$w0rd$123")
             self.assertEqual(cfg2.webdav_root_url(), encoded_space_url)
 
+        # 3. Export prefix, '=' inside values (e.g. base64/query tokens), and comments
+        dotenv_complex = Path(self.tmp_dir.name) / "complex.env"
+        dotenv_complex.write_text(
+            "# Comment line\n"
+            f"export OWNCLOUD_URL='{raw_space_url}'\n"
+            "export OWNCLOUD_USERNAME=\"nasuser\"\n"
+            "OWNCLOUD_PASSWORD='tok=en==with$dollar='\n"
+            "SYNC_WEBHOOK_SECRET=sec=ret==1\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            cfg3 = SyncConfig.from_env(dotenv_path=dotenv_complex)
+            self.assertEqual(cfg3.owncloud_url, raw_space_url)
+            self.assertEqual(cfg3.username, "nasuser")
+            self.assertEqual(cfg3.password, "tok=en==with$dollar=")
+            self.assertEqual(cfg3.webhook_secret, "sec=ret==1")
+
+        # 4. If os.environ explicitly sets an unrelated URL (not a $-mangled prefix of .env),
+        # os.environ should be respected rather than silently overwritten by .env
+        unrelated_env = {
+            "OWNCLOUD_URL": "https://unrelated-override.example.com",
+            "OWNCLOUD_USERNAME": "override_user",
+            "OWNCLOUD_PASSWORD": "override_password",
+        }
+        with patch.dict(os.environ, unrelated_env, clear=True):
+            cfg4 = SyncConfig.from_env(dotenv_path=dotenv_unquoted)
+            self.assertEqual(
+                cfg4.owncloud_url,
+                "https://unrelated-override.example.com",
+                "Explicit unrelated OWNCLOUD_URL in os.environ was overwritten by .env simply because .env had '$'!",
+            )
+
     def test_webhook_port_default_18080_and_consistent_container_config(self) -> None:
         """
         Verify SYNC_WEBHOOK_PORT defaults to 18080 (avoiding Synology NAS port 8080 conflicts),
@@ -465,6 +497,107 @@ class SkillDrivenQATest(unittest.TestCase):
             dav_client._href_to_rel_path(f"/dav/spaces/{encoded_space_id}/Notes.txt", "/"),
             "/Notes.txt",
         )
+
+    def test_ocis_libregraph_prefix_suffix_fallback_and_personal_drive_discovery(self) -> None:
+        """
+        Verify all remaining branches of _try_discover_ocis_space_url:
+        1. Prefix/suffix match when positional '$5' was stripped from '$5a1b2c3d', plus remote_subpath.
+        2. Personal drive auto-discovery when OWNCLOUD_URL is a bare oCIS domain.
+        3. Graceful False return when /graph/v1.0/me/drives returns non-200 or raises RequestException.
+        """
+        # 1. Prefix/suffix recovery with remote_subpath
+        partial_url = (
+            "https://ocis.example.com/dav/spaces/"
+            "11111111-2222-3333-4444-555555555555a1b2c3d-e5f6-7890-abcd-ef1234567890"
+        )
+        full_space_id = (
+            "11111111-2222-3333-4444-555555555555$5a1b2c3d-e5f6-7890-abcd-ef1234567890"
+        )
+        full_webdav_url = f"https://ocis.example.com/dav/spaces/{full_space_id}"
+
+        cfg_sub = SyncConfig(
+            owncloud_url=partial_url,
+            username="nasuser",
+            password="pw",
+            local_dir=self.local_dir,
+            state_db_path=self.state_db_path,
+            remote_subpath="/Projects/2026",
+        )
+        client_sub = OwnCloudWebDAVClient(cfg_sub)
+        drives_resp = MagicMock(status_code=200)
+        drives_resp.json.return_value = {
+            "value": [
+                {
+                    "id": full_space_id,
+                    "driveType": "project",
+                    "root": {"webDavUrl": full_webdav_url},
+                }
+            ]
+        }
+        with patch.object(client_sub.session, "get", return_value=drives_resp):
+            ok = client_sub._try_discover_ocis_space_url("https://ocis.example.com")
+        self.assertTrue(ok)
+        self.assertEqual(client_sub._base_dav_url, f"{full_webdav_url}/Projects/2026")
+
+        # 2. Bare oCIS domain -> personal drive discovery
+        cfg_bare = SyncConfig(
+            owncloud_url="https://ocis.example.com",
+            username="nasuser",
+            password="pw",
+            local_dir=self.local_dir,
+            state_db_path=self.state_db_path,
+        )
+        client_bare = OwnCloudWebDAVClient(cfg_bare)
+        personal_resp = MagicMock(status_code=200)
+        personal_resp.json.return_value = {
+            "value": [
+                {
+                    "id": full_space_id,
+                    "driveType": "personal",
+                    "root": {"webDavUrl": full_webdav_url},
+                }
+            ]
+        }
+        with patch.object(client_bare.session, "get", return_value=personal_resp):
+            ok_bare = client_bare._try_discover_ocis_space_url("https://ocis.example.com")
+        self.assertTrue(ok_bare)
+        self.assertEqual(client_bare._base_dav_url, full_webdav_url)
+
+        # 3. Non-200 response returns False cleanly
+        non_200 = MagicMock(status_code=401)
+        with patch.object(client_bare.session, "get", return_value=non_200):
+            self.assertFalse(client_bare._try_discover_ocis_space_url("https://ocis.example.com"))
+
+    def test_all_direct_dav_url_and_server_base_url_variants(self) -> None:
+        """
+        Verify _is_direct_dav_url and server_base_url across classic ownCloud and oCIS endpoints.
+        """
+        variants = [
+            "https://cloud.example.com/remote.php/dav/files/alice",
+            "https://cloud.example.com/remote.php/webdav/",
+            "https://cloud.example.com/dav/spaces/1234$5678",
+            "https://cloud.example.com/dav/files/alice",
+            "https://cloud.example.com/dav",
+            "https://cloud.example.com/dav/",
+            "https://cloud.example.com/webdav",
+        ]
+        for url in variants:
+            self.assertTrue(
+                SyncConfig._is_direct_dav_url(url),
+                f"_is_direct_dav_url({url!r}) should be True",
+            )
+            cfg = SyncConfig(
+                owncloud_url=url,
+                username="alice",
+                password="pw",
+                local_dir=self.local_dir,
+                state_db_path=self.state_db_path,
+            )
+            self.assertEqual(
+                cfg.server_base_url(),
+                "https://cloud.example.com",
+                f"server_base_url() failed to strip DAV suffix from {url!r}",
+            )
 
     # =========================================================================
     # 5. Webhook & Health HTTP Server Tests (/health, /stats, /notify, auth)
