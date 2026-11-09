@@ -355,6 +355,69 @@ class SkillDrivenQATest(unittest.TestCase):
         self.assertEqual(self.client.mkcol_requests, 0)
         self.assertTrue(local_file.exists())
 
+        # Also verify sync_local_paths (from inotify) skips pushing while root '/' is unsynced
+        pushed = self.engine.sync_local_paths(["/LocalFolder/notes.txt"])
+        self.assertEqual(pushed, 0)
+        self.assertEqual(self.client.put_requests, 0)
+        self.assertEqual(self.client.mkcol_requests, 0)
+
+    def test_ocis_libregraph_recovers_env_stripped_dollar_space_url(self) -> None:
+        """
+        If Docker Compose .env variable expansion stripped '$<8hex>' from an oCIS Space ID
+        (causing the initial PROPFIND on /dav/spaces/<truncated> to return 404),
+        discover_endpoints() must query /graph/v1.0/me/drives and recover the full Space WebDAV URL.
+        """
+        truncated_url = (
+            "https://ocis.example.com/dav/spaces/"
+            "11111111-2222-3333-4444-555555555555-e5f6-7890-abcd-ef1234567890"
+        )
+        full_space_id = (
+            "11111111-2222-3333-4444-555555555555$a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        )
+        full_webdav_url = f"https://ocis.example.com/dav/spaces/{full_space_id}"
+
+        cfg = SyncConfig(
+            owncloud_url=truncated_url,
+            username="nasuser",
+            password="pw",
+            local_dir=self.local_dir,
+            state_db_path=self.state_db_path,
+        )
+        dav_client = OwnCloudWebDAVClient(cfg)
+
+        propfind_404 = MagicMock(status_code=404)
+        drives_200 = MagicMock(status_code=200)
+        drives_200.json.return_value = {
+            "value": [
+                {
+                    "id": full_space_id,
+                    "driveType": "personal",
+                    "root": {
+                        "webDavUrl": full_webdav_url,
+                    },
+                }
+            ]
+        }
+        ocs_404 = MagicMock(status_code=404)
+
+        with (
+            patch.object(dav_client.session, "request", return_value=propfind_404),
+            patch.object(dav_client.session, "get", side_effect=[drives_200, ocs_404, ocs_404]),
+        ):
+            dav_client.discover_endpoints()
+
+        self.assertEqual(dav_client._base_dav_url, full_webdav_url)
+        self.assertEqual(
+            dav_client._href_to_rel_path(f"/dav/spaces/{full_space_id}/Notes.txt", "/"),
+            "/Notes.txt",
+        )
+        # Also verify percent-encoded '%24' in <d:href> matches
+        encoded_space_id = full_space_id.replace("$", "%24")
+        self.assertEqual(
+            dav_client._href_to_rel_path(f"/dav/spaces/{encoded_space_id}/Notes.txt", "/"),
+            "/Notes.txt",
+        )
+
     # =========================================================================
     # 5. Webhook & Health HTTP Server Tests (/health, /stats, /notify, auth)
     # =========================================================================

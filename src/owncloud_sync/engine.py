@@ -385,6 +385,11 @@ class SyncEngine:
         and refreshes ancestor folder ETags so no redundant tree crawl occurs.
         """
         with self._sync_lock:
+            if self.state.get("/") is None:
+                logger.warning(
+                    "Skipping local path push because remote root '/' has not been synced yet."
+                )
+                return 0
             normalized = sorted(
                 {
                     SyncConfig.normalize_rel_path(p)

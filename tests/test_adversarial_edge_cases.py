@@ -246,6 +246,7 @@ class AdversarialSyncEngineTest(unittest.TestCase):
         self.assertTrue((self.local_dir / "Finance" / "Reports" / "annual.xlsx").is_file())
 
     def test_watcher_debounce_suppression_and_ignore_filtering(self) -> None:
+        self.engine.sync_from_remote()
         watcher = LocalSyncWatcher(self.engine, debounce_sec=0.05)
 
         # 1. Ignored paths should never be queued

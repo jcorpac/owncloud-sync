@@ -3,6 +3,7 @@ from __future__ import annotations
 import email.utils
 import logging
 import os
+import re
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -89,7 +90,7 @@ class OwnCloudWebDAVClient:
         caps = ServerCapabilities()
         base_server = self.config.server_base_url()
 
-        # 1. Verify WebDAV root or fallback to /remote.php/webdav
+        # 1. Verify WebDAV root or fallback to oCIS LibreGraph / legacy /remote.php/webdav
         try:
             resp = self.session.request(
                 "PROPFIND",
@@ -98,23 +99,25 @@ class OwnCloudWebDAVClient:
                 data=PROPFIND_BODY,
                 timeout=self.config.request_timeout_sec,
             )
-            if resp.status_code == 404 and not self.config._is_direct_dav_url(self.config.owncloud_url):
-                fallback = f"{base_server}/remote.php/webdav"
-                sub = self.config.normalize_rel_path(self.config.remote_subpath)
-                if sub != "/":
-                    encoded_sub = "/".join(quote(part, safe="") for part in sub.lstrip("/").split("/"))
-                    fallback = f"{fallback}/{encoded_sub}"
-                test_resp = self.session.request(
-                    "PROPFIND",
-                    fallback + "/",
-                    headers={"Depth": "0", "Content-Type": "application/xml; charset=utf-8"},
-                    data=PROPFIND_BODY,
-                    timeout=self.config.request_timeout_sec,
-                )
-                if test_resp.status_code in (200, 207):
-                    logger.info("Using legacy ownCloud WebDAV root: %s", fallback)
-                    self._base_dav_url = fallback
-                    self._base_dav_path = urlparse(self._base_dav_url).path.rstrip("/")
+            if resp.status_code == 404:
+                if not self._try_discover_ocis_space_url(base_server):
+                    if not self.config._is_direct_dav_url(self.config.owncloud_url):
+                        fallback = f"{base_server}/remote.php/webdav"
+                        sub = self.config.normalize_rel_path(self.config.remote_subpath)
+                        if sub != "/":
+                            encoded_sub = "/".join(quote(part, safe="") for part in sub.lstrip("/").split("/"))
+                            fallback = f"{fallback}/{encoded_sub}"
+                        test_resp = self.session.request(
+                            "PROPFIND",
+                            fallback + "/",
+                            headers={"Depth": "0", "Content-Type": "application/xml; charset=utf-8"},
+                            data=PROPFIND_BODY,
+                            timeout=self.config.request_timeout_sec,
+                        )
+                        if test_resp.status_code in (200, 207):
+                            logger.info("Using legacy ownCloud WebDAV root: %s", fallback)
+                            self._base_dav_url = fallback
+                            self._base_dav_path = urlparse(self._base_dav_url).path.rstrip("/")
         except requests.RequestException as exc:
             logger.warning("Initial WebDAV endpoint probe warning: %s", exc)
 
@@ -159,6 +162,88 @@ class OwnCloudWebDAVClient:
                 logger.debug("Capabilities probe on %s skipped: %s", ocs_url, exc)
 
         return caps
+
+    def _try_discover_ocis_space_url(self, base_server: str) -> bool:
+        """
+        Queries oCIS LibreGraph (/graph/v1.0/me/drives) to discover or recover the Space WebDAV URL.
+        Specifically handles the common Docker Compose .env pitfall where an unescaped '$' in an oCIS
+        Space ID ('<provider-uuid>$<space-uuid>') gets stripped by env variable expansion.
+        """
+        drives_url = f"{base_server}/graph/v1.0/me/drives"
+        try:
+            resp = self.session.get(
+                drives_url,
+                headers={"Accept": "application/json"},
+                timeout=15,
+            )
+            if resp.status_code != 200:
+                return False
+            data = resp.json()
+            drives = data.get("value", [])
+            if not isinstance(drives, list) or not drives:
+                return False
+
+            current_decoded_path = unquote(self._base_dav_path).rstrip("/")
+            chosen_webdav_url: str | None = None
+
+            if "/dav/spaces/" in current_decoded_path:
+                partial_space_id = current_decoded_path.split("/dav/spaces/", 1)[1].split("/", 1)[0]
+                for drv in drives:
+                    webdav_url = drv.get("root", {}).get("webDavUrl", "")
+                    if not webdav_url:
+                        continue
+                    drv_path = unquote(urlparse(webdav_url).path).rstrip("/")
+                    if "/dav/spaces/" not in drv_path:
+                        continue
+                    full_space_id = drv_path.split("/dav/spaces/", 1)[1].split("/", 1)[0]
+                    # Check if Docker/shell env expansion stripped '$<var>' from full_space_id
+                    env_stripped_id = re.sub(r"\$[A-Za-z_][A-Za-z0-9_]*", "", full_space_id)
+                    if full_space_id == partial_space_id or env_stripped_id == partial_space_id:
+                        chosen_webdav_url = webdav_url.rstrip("/")
+                        logger.warning(
+                            "Recovered full oCIS Space WebDAV URL (Docker .env '$' expansion had stripped part of Space ID): %s",
+                            chosen_webdav_url,
+                        )
+                        break
+                    # Also match if provider UUID prefix and trailing UUID groups match
+                    if "$" in full_space_id:
+                        prov_prefix = full_space_id.split("$", 1)[0]
+                        tail_groups = "-".join(full_space_id.split("-")[5:])
+                        if (
+                            partial_space_id.startswith(prov_prefix)
+                            and tail_groups
+                            and partial_space_id.endswith(tail_groups)
+                        ):
+                            chosen_webdav_url = webdav_url.rstrip("/")
+                            logger.warning(
+                                "Recovered full oCIS Space WebDAV URL via prefix/suffix match: %s",
+                                chosen_webdav_url,
+                            )
+                            break
+
+            if chosen_webdav_url is None and not self.config._is_direct_dav_url(self.config.owncloud_url):
+                for drv in drives:
+                    if drv.get("driveType") == "personal":
+                        webdav_url = drv.get("root", {}).get("webDavUrl", "")
+                        if webdav_url:
+                            chosen_webdav_url = webdav_url.rstrip("/")
+                            break
+
+            if not chosen_webdav_url:
+                return False
+
+            sub = self.config.normalize_rel_path(self.config.remote_subpath)
+            if sub != "/":
+                encoded_sub = "/".join(quote(part, safe="") for part in sub.lstrip("/").split("/"))
+                chosen_webdav_url = f"{chosen_webdav_url}/{encoded_sub}"
+
+            self._base_dav_url = chosen_webdav_url
+            self._base_dav_path = urlparse(self._base_dav_url).path.rstrip("/")
+            logger.info("Using oCIS Space WebDAV root: %s", self._base_dav_url)
+            return True
+        except Exception as exc:
+            logger.debug("oCIS LibreGraph drive discovery skipped: %s", exc)
+            return False
 
     def propfind_depth0(self, rel_path: str = "/") -> RemoteItem | None:
         """Performs a single Depth:0 PROPFIND request to read the ETag of one folder/file."""
