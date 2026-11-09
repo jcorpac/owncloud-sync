@@ -49,6 +49,7 @@ class SyncEngine:
         self._sync_lock = threading.RLock()
         self._suppressed_lock = threading.Lock()
         self._suppressed_paths: dict[str, float] = {}
+        self._remote_walk_uploaded_parents: set[str] | None = None
 
         self.config.local_dir.mkdir(parents=True, exist_ok=True)
 
@@ -118,7 +119,13 @@ class SyncEngine:
                 stored_root.remote_etag if stored_root else "<initial>",
                 root_item.etag,
             )
-            self._sync_remote_directory("/")
+            self._remote_walk_uploaded_parents = set()
+            try:
+                self._sync_remote_directory("/")
+                if self._remote_walk_uploaded_parents:
+                    self._refresh_ancestor_etags(self._remote_walk_uploaded_parents)
+            finally:
+                self._remote_walk_uploaded_parents = None
             self.stats.last_sync_timestamp = time.time()
             return True
 
@@ -128,6 +135,12 @@ class SyncEngine:
         dir_item, remote_children = self.client.propfind_depth1(rel_dir)
 
         local_dir = self.local_path_for(rel_dir)
+        if local_dir.exists() and not local_dir.is_dir():
+            self.suppress_local_path(rel_dir)
+            try:
+                local_dir.unlink()
+            except OSError:
+                pass
         if not local_dir.exists():
             self.suppress_local_path(rel_dir)
             local_dir.mkdir(parents=True, exist_ok=True)
@@ -176,6 +189,11 @@ class SyncEngine:
         self, remote_item: RemoteItem, stored: SyncEntry | None
     ) -> None:
         local_file = self.local_path_for(remote_item.rel_path)
+        if local_file.exists() and local_file.is_dir():
+            self.suppress_local_path(remote_item.rel_path)
+            shutil.rmtree(local_file, ignore_errors=True)
+            self.state.remove_subtree(remote_item.rel_path)
+            stored = None
         local_exists = local_file.exists() and local_file.is_file()
 
         if (
@@ -371,9 +389,16 @@ class SyncEngine:
         with self._sync_lock:
             affected_parents: set[str] = set()
             actions = self._scan_local_subtree("/", affected_parents)
-            # Also check if any tracked file was deleted locally while offline
-            for rel_path, entry in list(self.state.all_entries().items()):
+            # Also check if any tracked path was deleted locally while offline (shallowest first)
+            tracked_paths = sorted(
+                self.state.all_entries().keys(),
+                key=lambda p: (p.count("/"), p),
+            )
+            for rel_path in tracked_paths:
                 if rel_path == "/" or self.config.is_ignored(rel_path):
+                    continue
+                if self.state.get(rel_path) is None:
+                    # Already removed as part of a deleted parent directory subtree
                     continue
                 local_target = self.local_path_for(rel_path)
                 if not local_target.exists():
@@ -474,6 +499,8 @@ class SyncEngine:
             local_mtime=stat.st_mtime,
             local_size=stat.st_size,
         )
+        if self._remote_walk_uploaded_parents is not None:
+            self._remote_walk_uploaded_parents.add(StateDB.parent_of(rel_path) or "/")
         self.stats.files_uploaded += 1
         logger.info("Uploaded local file: %s (%d bytes)", rel_path, stat.st_size)
 

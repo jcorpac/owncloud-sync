@@ -129,9 +129,14 @@ class StateDB:
             if rel_path == "/":
                 self._conn.execute("DELETE FROM sync_state")
             else:
-                prefix = rel_path + "/%"
+                escaped = (
+                    rel_path.replace("\\", "\\\\")
+                    .replace("%", "\\%")
+                    .replace("_", "\\_")
+                )
+                prefix = escaped + "/%"
                 self._conn.execute(
-                    "DELETE FROM sync_state WHERE rel_path = ? OR rel_path LIKE ?",
+                    "DELETE FROM sync_state WHERE rel_path = ? OR rel_path LIKE ? ESCAPE '\\'",
                     (rel_path, prefix),
                 )
 

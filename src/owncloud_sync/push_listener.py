@@ -9,7 +9,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
 import requests
-import websocket
+
+try:
+    import websocket
+except ImportError:  # pragma: no cover
+    websocket = None  # type: ignore[assignment]
 
 from .config import SyncConfig
 from .engine import SyncEngine
