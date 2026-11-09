@@ -4,7 +4,7 @@ import fnmatch
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 
 DEFAULT_IGNORE_PATTERNS = [
@@ -33,7 +33,7 @@ class SyncConfig:
 
     owncloud_url: str
     username: str
-    password: str
+    password: str = field(repr=False)
     local_dir: Path
     state_db_path: Path
     remote_subpath: str = "/"
@@ -58,7 +58,7 @@ class SyncConfig:
     # Local webhook / healthcheck server settings
     webhook_host: str = "0.0.0.0"
     webhook_port: int = 8080
-    webhook_secret: str | None = None
+    webhook_secret: str | None = field(default=None, repr=False)
 
     # TLS verification
     verify_tls: bool = True
@@ -121,7 +121,15 @@ class SyncConfig:
     def normalize_rel_path(path: str) -> str:
         """Normalizes a relative sync path to start with '/' and have no trailing '/' (except root '/')."""
         cleaned = path.replace("\\", "/").strip()
-        parts = [p for p in cleaned.split("/") if p and p != "."]
+        parts: list[str] = []
+        for p in cleaned.split("/"):
+            if not p or p == ".":
+                continue
+            if p == "..":
+                if parts:
+                    parts.pop()
+                continue
+            parts.append(p)
         if not parts:
             return "/"
         return "/" + "/".join(parts)
@@ -157,9 +165,11 @@ class SyncConfig:
         if "/remote.php/" in raw:
             base_dav = raw
         else:
-            base_dav = f"{raw}/remote.php/dav/files/{self.username}"
+            encoded_user = quote(self.username, safe="")
+            base_dav = f"{raw}/remote.php/dav/files/{encoded_user}"
 
         sub = self.normalize_rel_path(self.remote_subpath)
         if sub == "/":
             return base_dav
-        return f"{base_dav}{sub}"
+        encoded_sub = "/".join(quote(part, safe="") for part in sub.lstrip("/").split("/"))
+        return f"{base_dav}/{encoded_sub}"

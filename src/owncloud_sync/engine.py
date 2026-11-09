@@ -72,9 +72,13 @@ class SyncEngine:
 
     def local_path_for(self, rel_path: str) -> Path:
         norm = SyncConfig.normalize_rel_path(rel_path)
+        base = self.config.local_dir.resolve()
         if norm == "/":
-            return self.config.local_dir
-        return self.config.local_dir.joinpath(*norm.lstrip("/").split("/"))
+            return base
+        candidate = base.joinpath(*norm.lstrip("/").split("/")).resolve()
+        if not candidate.is_relative_to(base):
+            raise ValueError(f"Path {rel_path!r} escapes local sync directory {base}")
+        return candidate
 
     def rel_path_for(self, local_path: Path) -> str | None:
         try:
@@ -308,14 +312,69 @@ class SyncEngine:
                 self._upload_local_file(stored.rel_path, local_target)
                 return
 
-        self.suppress_local_path(stored.rel_path)
         if local_target.is_dir():
-            shutil.rmtree(local_target, ignore_errors=True)
-        else:
-            try:
-                local_target.unlink()
-            except OSError:
-                pass
+            preserved_files: list[tuple[str, Path]] = []
+            for root_str, _dirs, files in os.walk(local_target, topdown=False):
+                root_path = Path(root_str)
+                for fname in files:
+                    fpath = root_path / fname
+                    frel = self.rel_path_for(fpath)
+                    if frel is None or self.config.is_ignored(frel):
+                        try:
+                            fpath.unlink()
+                        except OSError:
+                            pass
+                        continue
+                    try:
+                        fstat = fpath.stat()
+                    except OSError:
+                        continue
+                    stored_file = self.state.get(frel)
+                    if (
+                        stored_file is None
+                        or stored_file.is_dir
+                        or self._is_locally_modified(fstat.st_mtime, fstat.st_size, stored_file)
+                    ):
+                        preserved_files.append((frel, fpath))
+                    else:
+                        self.suppress_local_path(frel)
+                        try:
+                            fpath.unlink()
+                        except OSError:
+                            pass
+                        self.state.remove_subtree(frel)
+
+                # Remove directory only if no preserved local files remain inside it
+                try:
+                    if not any(root_path.iterdir()):
+                        drel = self.rel_path_for(root_path)
+                        if drel:
+                            self.suppress_local_path(drel)
+                        root_path.rmdir()
+                except OSError:
+                    pass
+
+            self.state.remove_subtree(stored.rel_path)
+            if preserved_files:
+                affected_parents: set[str] = set()
+                for frel, fpath in sorted(preserved_files, key=lambda item: item[0]):
+                    parent_rel = StateDB.parent_of(frel) or "/"
+                    self._ensure_remote_dir_chain(parent_rel, affected_parents)
+                    self._upload_local_file(frel, fpath)
+                    affected_parents.add(parent_rel)
+                if self._remote_walk_uploaded_parents is not None:
+                    self._remote_walk_uploaded_parents.update(affected_parents)
+                return
+
+            self.stats.remote_deletes_applied_locally += 1
+            logger.info("Deleted local directory (removed on remote): %s", stored.rel_path)
+            return
+
+        self.suppress_local_path(stored.rel_path)
+        try:
+            local_target.unlink()
+        except OSError:
+            pass
         self.state.remove_subtree(stored.rel_path)
         self.stats.remote_deletes_applied_locally += 1
         logger.info("Deleted local path (removed on remote): %s", stored.rel_path)

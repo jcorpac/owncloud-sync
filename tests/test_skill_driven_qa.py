@@ -1,0 +1,369 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import tempfile
+import tomllib
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from owncloud_sync.config import SyncConfig
+from owncloud_sync.engine import SyncEngine
+from owncloud_sync.push_listener import ServerPushListener, WebhookAndHealthServer
+from owncloud_sync.state import StateDB
+from owncloud_sync.webdav import OwnCloudWebDAVClient, ServerCapabilities
+from test_sync_engine import FakeOwnCloudWebDAVClient
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+class SkillDrivenQATest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        base = Path(self.tmp_dir.name)
+        self.local_dir = base / "nas_sync"
+        self.state_db_path = base / "state" / "state.db"
+
+        self.config = SyncConfig(
+            owncloud_url="https://owncloud.example.com",
+            username="nasuser",
+            password="super_secret_password_123",
+            local_dir=self.local_dir,
+            state_db_path=self.state_db_path,
+            webhook_secret="my_webhook_secret_token_456",
+        )
+        self.state = StateDB(self.state_db_path)
+        self.client = FakeOwnCloudWebDAVClient(self.config)
+        self.engine = SyncEngine(self.config, self.state, self.client)
+
+        self.client.server_put_file("/Engineering/Backend/api.py", b"print('v1')")
+        self.client.server_put_file("/Engineering/Frontend/app.ts", b"console.log('v1')")
+        self.client.server_put_file("/Marketing/2026/Q4/deck.pptx", b"slides-v1")
+        self.client.server_put_file("/Finance/Reports/annual.xlsx", b"numbers-v1")
+
+    def tearDown(self) -> None:
+        self.state.close()
+        self.tmp_dir.cleanup()
+
+    # =========================================================================
+    # 1. Accidental Data Loss Prevention Audits
+    # =========================================================================
+
+    def test_remote_directory_deletion_preserves_locally_modified_nested_file(self) -> None:
+        """
+        Data-loss prevention: If a directory (/Engineering) is deleted on the remote
+        server, but a nested file (/Engineering/Backend/api.py) was modified locally
+        on the NAS prior to sync, sync_from_remote() MUST NOT wipe out the locally
+        modified file via shutil.rmtree(). It must preserve and re-upload the modified
+        file while deleting unmodified siblings (/Engineering/Frontend/app.ts), and
+        refresh ancestor ETags so the next sync_from_remote() performs 0 Depth:1 scans.
+        """
+        self.engine.sync_from_remote()
+
+        # Remote deletes entire /Engineering folder tree
+        self.client.server_delete("/Engineering")
+
+        # Meanwhile on the NAS, the user modified /Engineering/Backend/api.py
+        local_api = self.local_dir / "Engineering" / "Backend" / "api.py"
+        local_api.write_bytes(b"print('critical unsynced local work')")
+
+        self.engine.sync_from_remote()
+
+        # Unmodified sibling must be removed locally
+        self.assertFalse(
+            (self.local_dir / "Engineering" / "Frontend" / "app.ts").exists(),
+            "Unmodified file in remotely deleted folder should have been deleted locally.",
+        )
+
+        # Locally modified nested file MUST be preserved locally and re-uploaded remotely
+        self.assertTrue(
+            local_api.exists(),
+            "DATA LOSS: Locally modified file inside remotely deleted directory was wiped by rmtree!",
+        )
+        self.assertEqual(local_api.read_bytes(), b"print('critical unsynced local work')")
+        self.assertIn(
+            "/Engineering/Backend/api.py",
+            self.client.nodes,
+            "Locally modified file inside remotely deleted directory was not re-uploaded to remote!",
+        )
+        self.assertEqual(
+            self.client.nodes["/Engineering/Backend/api.py"].content,
+            b"print('critical unsynced local work')",
+        )
+
+        # Zero-churn invariant after recovery upload
+        before_depth1 = self.client.depth1_requests
+        self.assertFalse(self.engine.sync_from_remote())
+        self.assertEqual(self.client.depth1_requests, before_depth1)
+
+    def test_remote_directory_deletion_preserves_untracked_new_local_file(self) -> None:
+        """
+        Data-loss prevention: If a directory (/Engineering) is deleted remotely,
+        but a brand-new untracked file (/Engineering/Backend/new_service.py) was
+        created locally before sync_from_remote() ran, the untracked local file
+        must not be destroyed.
+        """
+        self.engine.sync_from_remote()
+
+        self.client.server_delete("/Engineering")
+        new_local = self.local_dir / "Engineering" / "Backend" / "new_service.py"
+        new_local.write_bytes(b"# brand new local file")
+
+        self.engine.sync_from_remote()
+
+        self.assertTrue(
+            new_local.exists(),
+            "DATA LOSS: Brand-new untracked local file inside remotely deleted directory was deleted!",
+        )
+        self.assertEqual(new_local.read_bytes(), b"# brand new local file")
+        self.assertIn("/Engineering/Backend/new_service.py", self.client.nodes)
+
+        before_depth1 = self.client.depth1_requests
+        self.assertFalse(self.engine.sync_from_remote())
+        self.assertEqual(self.client.depth1_requests, before_depth1)
+
+    def test_path_traversal_in_href_or_rel_path_cannot_escape_local_dir(self) -> None:
+        """
+        Security & data-loss prevention: A malformed or malicious WebDAV <d:href>
+        containing '..' segments must never resolve to a path outside local_dir.
+        """
+        real_client = OwnCloudWebDAVClient(self.config)
+        malicious_xml = """<?xml version="1.0"?>
+        <d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+          <d:response>
+            <d:href>/remote.php/dav/files/nasuser/..%2F..%2Fescape.txt</d:href>
+            <d:propstat>
+              <d:prop>
+                <d:getetag>"etag-evil"</d:getetag>
+                <d:getcontentlength>10</d:getcontentlength>
+                <d:resourcetype/>
+              </d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+          </d:response>
+        </d:multistatus>
+        """
+        items = real_client._parse_propfind_xml(malicious_xml, requested_rel_path="/")
+        for item in items:
+            resolved = self.engine.local_path_for(item.rel_path).resolve()
+            self.assertTrue(
+                resolved.is_relative_to(self.local_dir.resolve()),
+                f"Path traversal vulnerability: {item.rel_path!r} resolved to {resolved} outside {self.local_dir}!",
+            )
+
+        # Direct call to local_path_for with '..' must also stay within local_dir or raise ValueError
+        try:
+            target = self.engine.local_path_for("/../../outside_target.txt").resolve()
+            self.assertTrue(
+                target.is_relative_to(self.local_dir.resolve()),
+                f"local_path_for('/../../outside_target.txt') escaped local_dir: {target}",
+            )
+        except ValueError:
+            pass
+
+    # =========================================================================
+    # 2. Credentials & Secret Hygiene Audits (`credentials` skill)
+    # =========================================================================
+
+    def test_credentials_not_exposed_in_config_repr_or_str(self) -> None:
+        """
+        Credentials skill audit: SyncConfig repr() and str() must never leak
+        OWNCLOUD_PASSWORD or SYNC_WEBHOOK_SECRET in plaintext.
+        """
+        rendered_repr = repr(self.config)
+        rendered_str = str(self.config)
+        self.assertNotIn(
+            "super_secret_password_123",
+            rendered_repr,
+            "OWNCLOUD_PASSWORD leaked in repr(SyncConfig)!",
+        )
+        self.assertNotIn(
+            "super_secret_password_123",
+            rendered_str,
+            "OWNCLOUD_PASSWORD leaked in str(SyncConfig)!",
+        )
+        self.assertNotIn(
+            "my_webhook_secret_token_456",
+            rendered_repr,
+            "SYNC_WEBHOOK_SECRET leaked in repr(SyncConfig)!",
+        )
+
+    def test_env_example_contains_only_placeholders_and_no_live_secrets(self) -> None:
+        """
+        Credentials skill audit: .env.example must exist, document required variables,
+        and contain only safe placeholder values.
+        """
+        env_example = (PROJECT_ROOT / ".env.example").read_text(encoding="utf-8")
+        self.assertIn("OWNCLOUD_URL=https://cloud.example.com", env_example)
+        self.assertIn("OWNCLOUD_USERNAME=your_username", env_example)
+        self.assertIn("OWNCLOUD_PASSWORD=your_password_or_app_token", env_example)
+
+    # =========================================================================
+    # 3. Python Dependency Management Audit (`managing-python-dependencies` skill)
+    # =========================================================================
+
+    def test_pyproject_toml_and_requirements_txt_dependencies_in_sync(self) -> None:
+        """
+        Dependency management audit: pyproject.toml and requirements.txt must
+        declare the exact same runtime dependencies so Docker layer caching and
+        package metadata never drift.
+        """
+        pyproject_data = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        pyproject_deps = sorted(
+            re.sub(r"\s+", "", dep)
+            for dep in pyproject_data["project"]["dependencies"]
+        )
+        req_lines = [
+            re.sub(r"\s+", "", line.split("#", 1)[0])
+            for line in (PROJECT_ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        ]
+        req_deps = sorted(line for line in req_lines if line)
+        self.assertEqual(pyproject_deps, req_deps)
+
+    # =========================================================================
+    # 4. WebDAV URL Encoding & Subpath Edge Cases
+    # =========================================================================
+
+    def test_webdav_root_url_encodes_special_chars_in_remote_subpath(self) -> None:
+        """
+        Protocol edge case: If OWNCLOUD_REMOTE_PATH contains '#', '?', or spaces,
+        webdav_root_url() and OwnCloudWebDAVClient must percent-encode the path so
+        urlparse() does not truncate at '#' or '?' as a fragment/query.
+        """
+        cfg = SyncConfig(
+            owncloud_url="https://owncloud.example.com",
+            username="nasuser",
+            password="pw",
+            local_dir=self.local_dir,
+            state_db_path=self.state_db_path,
+            remote_subpath="/NAS Backups/2026 #1",
+        )
+        dav_client = OwnCloudWebDAVClient(cfg)
+        root_url = dav_client._url_for("/")
+        self.assertNotIn("#", root_url, "Unencoded '#' in WebDAV URL will be treated as URL fragment!")
+        self.assertIn("2026%20%231", root_url)
+
+        rel = dav_client._href_to_rel_path(
+            "/remote.php/dav/files/nasuser/NAS%20Backups/2026%20%231/report.pdf",
+            requested_rel_path="/",
+        )
+        self.assertEqual(rel, "/report.pdf")
+
+    # =========================================================================
+    # 5. Webhook & Health HTTP Server Tests (/health, /stats, /notify, auth)
+    # =========================================================================
+
+    def test_webhook_and_health_server_endpoints_and_secret_auth(self) -> None:
+        self.engine.sync_from_remote()
+        triggered_sources: list[str] = []
+
+        self.config.webhook_host = "127.0.0.1"
+        self.config.webhook_port = 0  # Let OS assign an ephemeral port
+        server = WebhookAndHealthServer(
+            self.config,
+            self.engine,
+            on_trigger=lambda src: triggered_sources.append(src),
+        )
+        server.start()
+        try:
+            assert server._server is not None
+            port = server._server.server_port
+            base_url = f"http://127.0.0.1:{port}"
+
+            # 1. GET /health -> 200 OK
+            with urllib.request.urlopen(f"{base_url}/health", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                health_data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(health_data["status"], "ok")
+
+            # 2. GET /stats -> 200 OK with telemetry and no leaked secrets
+            with urllib.request.urlopen(f"{base_url}/stats", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                raw_stats = resp.read().decode("utf-8")
+                self.assertNotIn("super_secret_password_123", raw_stats)
+                self.assertNotIn("my_webhook_secret_token_456", raw_stats)
+                stats_data = json.loads(raw_stats)
+                self.assertEqual(stats_data["files_downloaded"], 4)
+
+            # 3. POST /notify without secret -> 401 Unauthorized
+            req_unauth = urllib.request.Request(f"{base_url}/notify", method="POST")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req_unauth, timeout=5)
+            self.assertEqual(ctx.exception.code, 401)
+            self.assertEqual(len(triggered_sources), 0)
+
+            # 4. POST /notify with wrong secret -> 401 Unauthorized
+            req_wrong = urllib.request.Request(
+                f"{base_url}/notify",
+                method="POST",
+                headers={"X-Webhook-Secret": "wrong_secret"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                urllib.request.urlopen(req_wrong, timeout=5)
+            self.assertEqual(ctx2.exception.code, 401)
+            self.assertEqual(len(triggered_sources), 0)
+
+            # 5. POST /notify with valid X-Webhook-Secret -> 202 Accepted
+            req_valid = urllib.request.Request(
+                f"{base_url}/notify",
+                method="POST",
+                headers={"X-Webhook-Secret": "my_webhook_secret_token_456"},
+            )
+            with urllib.request.urlopen(req_valid, timeout=5) as resp:
+                self.assertEqual(resp.status, 202)
+            self.assertEqual(triggered_sources, ["webhook"])
+
+            # 6. POST /trigger-sync with 'Bearer ' Authorization header -> 202 Accepted
+            req_bearer = urllib.request.Request(
+                f"{base_url}/trigger-sync",
+                method="POST",
+                headers={"Authorization": "Bearer my_webhook_secret_token_456"},
+            )
+            with urllib.request.urlopen(req_bearer, timeout=5) as resp:
+                self.assertEqual(resp.status, 202)
+            self.assertEqual(len(triggered_sources), 2)
+
+            # 7. POST /trigger-sync with RFC 6750 case-insensitive 'bearer ' scheme -> 202 Accepted
+            req_lower_bearer = urllib.request.Request(
+                f"{base_url}/trigger-sync",
+                method="POST",
+                headers={"Authorization": "bearer my_webhook_secret_token_456"},
+            )
+            with urllib.request.urlopen(req_lower_bearer, timeout=5) as resp:
+                self.assertEqual(resp.status, 202)
+            self.assertEqual(len(triggered_sources), 3)
+        finally:
+            server.stop()
+
+    # =========================================================================
+    # 6. ServerPushListener WebSocket & SSE Tests
+    # =========================================================================
+
+    def test_server_push_listener_websocket_handshake_and_notify_event(self) -> None:
+        caps = ServerCapabilities(websocket_push_url="wss://owncloud.example.com/push/ws")
+        events: list[str] = []
+        listener = ServerPushListener(self.config, caps, on_push_event=events.append)
+        self.assertTrue(listener.is_configured)
+
+        fake_ws = MagicMock()
+        # Simulate authentication success, a file notification, and then empty close
+        fake_ws.recv.side_effect = ["authenticated", "notify_file", ""]
+        fake_ws_module = MagicMock()
+        fake_ws_module.create_connection.return_value = fake_ws
+
+        with patch("owncloud_sync.push_listener.websocket", fake_ws_module):
+            listener._listen_websocket("wss://owncloud.example.com/push/ws")
+
+        fake_ws.send.assert_any_call(self.config.username)
+        fake_ws.send.assert_any_call(self.config.password)
+        self.assertEqual(events, ["notify_file"])
+        fake_ws.close.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

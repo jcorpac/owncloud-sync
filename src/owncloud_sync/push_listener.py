@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import ssl
@@ -202,11 +203,12 @@ class WebhookAndHealthServer:
 
                 expected_secret = parent.config.webhook_secret
                 if expected_secret:
-                    provided = (
-                        self.headers.get("X-Webhook-Secret", "")
-                        or self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
-                    )
-                    if provided != expected_secret:
+                    provided = self.headers.get("X-Webhook-Secret", "").strip()
+                    if not provided:
+                        auth_hdr = self.headers.get("Authorization", "").strip()
+                        if auth_hdr[:7].lower() == "bearer ":
+                            provided = auth_hdr[7:].strip()
+                    if not provided or not hmac.compare_digest(provided, expected_secret):
                         self._send_json(401, {"error": "Unauthorized"})
                         return
 
