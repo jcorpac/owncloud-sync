@@ -1,0 +1,21 @@
+services:
+  owncloud-smart-sync:
+    build: .
+    container_name: owncloud-smart-sync
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Standard Synology DSM first admin user UID=1026, GID=100 (users)
+      - PUID=${PUID:-1026}
+      - PGID=${PGID:-100}
+      - TZ=${TZ:-America/Chicago}
+      - SYNC_LOCAL_DIR=/data/sync
+      - SYNC_STATE_DB=/data/state/state.db
+    volumes:
+      # Map your Synology NAS shared folder here:
+      - ${NAS_SYNC_PATH:-/volume1/owncloud}:/data/sync:rw
+      # Persistent SQLite ETag database (keeps folder ETags across container restarts):
+      - ${NAS_STATE_PATH:-./state}:/data/state:rw
+    ports:
+      - "${SYNC_WEBHOOK_PORT:-8080}:8080"
