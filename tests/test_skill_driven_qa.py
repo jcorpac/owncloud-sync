@@ -17,6 +17,8 @@ import zlib
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import requests
+
 from owncloud_sync.config import SyncConfig
 from owncloud_sync.engine import SyncEngine
 from owncloud_sync.main import SyncDaemon
@@ -1033,7 +1035,10 @@ class SkillDrivenQATest(unittest.TestCase):
                 # Wait for debounce_loop to process the overflow reconciliation
                 deadline = time.monotonic() + 2.0
                 while (
-                    self.engine.stats.inotify_overflow_recoveries == 0
+                    (
+                        self.engine.stats.inotify_overflow_recoveries == 0
+                        or "/Engineering/Backend/missed_overflow.py" not in self.client.nodes
+                    )
                     and time.monotonic() < deadline
                 ):
                     time.sleep(0.05)
@@ -1093,6 +1098,251 @@ class SkillDrivenQATest(unittest.TestCase):
             self.assertFalse(rel.startswith("/#recycle"), f"Should not watch #recycle path: {rel}")
             self.assertFalse(rel.startswith("/@tmp"), f"Should not watch @tmp path: {rel}")
             self.assertFalse(rel.startswith("/.space"), f"Should not watch .space path: {rel}")
+
+    # =========================================================================
+    # 9. SyncDaemon Network Disconnection, Reconnection & Formatting Tests
+    # =========================================================================
+
+    def test_sync_daemon_format_network_error_all_variants(self) -> None:
+        """
+        Verify SyncDaemon._format_network_error produces clean, human-readable
+        messages without leaking credentials or raw stack traces across:
+        1. DNS lookup failure (NameResolutionError, gaierror, Temporary failure in name resolution)
+        2. Connection timeout (ConnectTimeout, Connection timed out)
+        3. Connection refused (ConnectionRefusedError, Connection refused)
+        4. TLS/SSL handshake failure (SSLError, CERTIFICATE_VERIFY_FAILED)
+        5. Generic network errors (Connection reset, RemoteDisconnected)
+        6. URLs with custom ports, subpaths, and bare hostnames
+        """
+        daemon = SyncDaemon(self.config)
+        try:
+            # 1. DNS resolution failures
+            err_dns1 = requests.ConnectionError(
+                "HTTPSConnectionPool(host='owncloud.example.com', port=443): "
+                "Max retries exceeded with url: /dav (Caused by NameResolutionError('<obj>: Failed to resolve'))"
+            )
+            msg_dns1 = daemon._format_network_error(err_dns1)
+            self.assertEqual(
+                msg_dns1,
+                "DNS lookup failed for 'owncloud.example.com' (temporary name resolution failure). Will retry automatically.",
+            )
+
+            err_dns2 = requests.ConnectionError("[Errno -3] Temporary failure in name resolution")
+            msg_dns2 = daemon._format_network_error(err_dns2)
+            self.assertEqual(
+                msg_dns2,
+                "DNS lookup failed for 'owncloud.example.com' (temporary name resolution failure). Will retry automatically.",
+            )
+
+            err_dns3 = requests.ConnectionError("Failed to establish a new connection: [Errno 11001] getaddrinfo failed (gaierror)")
+            msg_dns3 = daemon._format_network_error(err_dns3)
+            self.assertEqual(
+                msg_dns3,
+                "DNS lookup failed for 'owncloud.example.com' (temporary name resolution failure). Will retry automatically.",
+            )
+
+            # 2. Connection timeouts
+            err_timeout1 = requests.ConnectTimeout("HTTPSConnectionPool: ConnectTimeout: Connection timed out after 30s")
+            msg_timeout1 = daemon._format_network_error(err_timeout1)
+            self.assertEqual(
+                msg_timeout1,
+                "Connection timed out reaching 'owncloud.example.com'. Will retry automatically.",
+            )
+
+            err_timeout2 = requests.Timeout("Connection timed out waiting for server response")
+            msg_timeout2 = daemon._format_network_error(err_timeout2)
+            self.assertEqual(
+                msg_timeout2,
+                "Connection timed out reaching 'owncloud.example.com'. Will retry automatically.",
+            )
+
+            # 3. Connection refused
+            err_refused1 = requests.ConnectionError("ConnectionRefusedError: [Errno 111] Connection refused")
+            msg_refused1 = daemon._format_network_error(err_refused1)
+            self.assertEqual(
+                msg_refused1,
+                "Connection refused by 'owncloud.example.com'. Will retry automatically.",
+            )
+
+            err_refused2 = requests.ConnectionError("Failed to establish connection: Connection refused by target machine")
+            msg_refused2 = daemon._format_network_error(err_refused2)
+            self.assertEqual(
+                msg_refused2,
+                "Connection refused by 'owncloud.example.com'. Will retry automatically.",
+            )
+
+            # 4. TLS/SSL handshake failures
+            err_ssl1 = requests.exceptions.SSLError("SSLError: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed")
+            msg_ssl1 = daemon._format_network_error(err_ssl1)
+            self.assertIn("TLS/SSL handshake failed connecting to 'owncloud.example.com':", msg_ssl1)
+            self.assertIn("CERTIFICATE_VERIFY_FAILED", msg_ssl1)
+
+            err_ssl2 = requests.ConnectionError("CERTIFICATE_VERIFY_FAILED: self-signed certificate in chain")
+            msg_ssl2 = daemon._format_network_error(err_ssl2)
+            self.assertIn("TLS/SSL handshake failed connecting to 'owncloud.example.com':", msg_ssl2)
+
+            # 5. Generic network error fallback
+            err_generic = requests.ConnectionError("RemoteDisconnected: Remote end closed connection without response")
+            msg_generic = daemon._format_network_error(err_generic)
+            self.assertEqual(
+                msg_generic,
+                "Network error connecting to 'owncloud.example.com': RemoteDisconnected: Remote end closed connection without response",
+            )
+
+            # 6. Host extraction from custom port and bare hostnames
+            daemon.config.owncloud_url = "https://nas.internal:8443/dav/spaces/my-space"
+            msg_port = daemon._format_network_error(err_timeout1)
+            self.assertEqual(
+                msg_port,
+                "Connection timed out reaching 'nas.internal:8443'. Will retry automatically.",
+            )
+
+            daemon.config.owncloud_url = "bare-hostname-no-scheme"
+            msg_bare = daemon._format_network_error(err_dns1)
+            self.assertEqual(
+                msg_bare,
+                "DNS lookup failed for 'bare-hostname-no-scheme' (temporary name resolution failure). Will retry automatically.",
+            )
+        finally:
+            daemon.state.close()
+
+    def test_sync_daemon_remote_disconnect_reconnect_cycle_and_log_deduplication(self) -> None:
+        """
+        Verify the coordinator loop in SyncDaemon.run():
+        1. When requests.ConnectionError / requests.Timeout occurs during remote Root ETag checks,
+           the daemon logs a WARNING with the clean formatted error without crashing.
+        2. _remote_connected transitions from True to False.
+        3. Subsequent failed checks are logged at DEBUG (no duplicate warning spam).
+        4. Once sync_from_remote succeeds again, daemon transitions _remote_connected back to True
+           and logs 'Reconnected successfully to ownCloud server.'.
+        5. Further successful checks do NOT log duplicate reconnection messages.
+        6. Unexpected non-network exceptions (e.g. RuntimeError) are caught and logged at
+           EXCEPTION/ERROR level without crashing the loop.
+        """
+        daemon_cfg = SyncConfig(
+            owncloud_url="https://owncloud.example.com",
+            username="nasuser",
+            password="super_secret_password_123",
+            local_dir=self.local_dir,
+            state_db_path=self.local_dir.parent / "daemon_net_state" / "state.db",
+            webhook_host="127.0.0.1",
+            webhook_port=0,
+            root_check_interval_sec=0.01,
+        )
+        daemon = SyncDaemon(daemon_cfg)
+        daemon.client = self.client
+        daemon.engine = SyncEngine(daemon_cfg, daemon.state, self.client)
+
+        calls: list[str] = []
+        cycle_count = 0
+
+        def controlled_sync_from_remote() -> bool:
+            nonlocal cycle_count
+            cycle_count += 1
+            daemon._remote_wake_event.set()  # keep loop executing immediately
+
+            if cycle_count == 1:
+                # Initial sync before loop starts
+                calls.append("initial_sync")
+                return True
+            elif cycle_count == 2:
+                # Loop iteration 1: First network disconnect (DNS NameResolutionError)
+                calls.append("loop_dns_fail_1")
+                raise requests.ConnectionError("NameResolutionError: Failed to resolve 'owncloud.example.com'")
+            elif cycle_count == 3:
+                # Loop iteration 2: Second network failure (DNS temporary failure) -> suppressed to DEBUG
+                calls.append("loop_dns_fail_2")
+                raise requests.ConnectionError("Temporary failure in name resolution")
+            elif cycle_count == 4:
+                # Loop iteration 3: Third network failure (ConnectTimeout) -> suppressed to DEBUG
+                calls.append("loop_timeout_3")
+                raise requests.ConnectTimeout("ConnectTimeout: connection timed out")
+            elif cycle_count == 5:
+                # Loop iteration 4: Reconnected successfully
+                calls.append("loop_reconnected_4")
+                return False
+            elif cycle_count == 6:
+                # Loop iteration 5: Subsequent successful cycle (no duplicate reconnection log)
+                calls.append("loop_still_ok_5")
+                return False
+            elif cycle_count == 7:
+                # Loop iteration 6: Unexpected runtime error caught gracefully
+                calls.append("loop_unexpected_exc_6")
+                raise RuntimeError("simulated transient local error")
+            else:
+                daemon._stop_event.set()
+                return False
+
+        with (
+            self.assertLogs("owncloud_sync.main", level="DEBUG") as log_ctx,
+            patch.object(
+                daemon.client,
+                "discover_endpoints",
+                return_value=ServerCapabilities(server_product="oCIS", version_string="5.0"),
+            ),
+            patch.object(daemon.engine, "sync_from_remote", side_effect=controlled_sync_from_remote),
+            patch.object(daemon.watcher, "start"),
+            patch.object(daemon.watcher, "stop"),
+            patch.object(ServerPushListener, "start"),
+            patch.object(ServerPushListener, "stop"),
+        ):
+            try:
+                daemon.run()
+            finally:
+                if daemon._http_server:
+                    daemon._http_server.stop()
+                daemon.watcher.stop()
+                daemon.state.close()
+
+        # Verify all cycles were hit in order
+        expected_calls = [
+            "initial_sync",
+            "loop_dns_fail_1",
+            "loop_dns_fail_2",
+            "loop_timeout_3",
+            "loop_reconnected_4",
+            "loop_still_ok_5",
+            "loop_unexpected_exc_6",
+        ]
+        self.assertEqual(calls, expected_calls)
+
+        # Inspect logged messages
+        warnings = [rec.getMessage() for rec in log_ctx.records if rec.levelno == logging.WARNING]
+        infos = [rec.getMessage() for rec in log_ctx.records if rec.levelno == logging.INFO]
+        debugs = [rec.getMessage() for rec in log_ctx.records if rec.levelno == logging.DEBUG]
+        errors = [rec.getMessage() for rec in log_ctx.records if rec.levelno == logging.ERROR]
+
+        # 1. Warning logged exactly once for the initial disconnect
+        disconnect_warnings = [m for m in warnings if "Remote connection lost during Root ETag check" in m]
+        self.assertEqual(
+            len(disconnect_warnings),
+            1,
+            f"Expected exactly 1 disconnect warning, found {len(disconnect_warnings)}: {disconnect_warnings}",
+        )
+        self.assertIn("DNS lookup failed for 'owncloud.example.com'", disconnect_warnings[0])
+
+        # 2. Subsequent failures logged at DEBUG to prevent log spam
+        subsequent_debugs = [m for m in debugs if "Still unable to reach remote server" in m]
+        self.assertEqual(
+            len(subsequent_debugs),
+            2,
+            f"Expected 2 suppressed debug logs, found {len(subsequent_debugs)}: {subsequent_debugs}",
+        )
+        self.assertIn("DNS lookup failed for 'owncloud.example.com'", subsequent_debugs[0])
+        self.assertIn("Connection timed out reaching 'owncloud.example.com'", subsequent_debugs[1])
+
+        # 3. Exactly one reconnection INFO message logged upon recovery
+        reconnect_infos = [m for m in infos if "Reconnected successfully to ownCloud server." in m]
+        self.assertEqual(
+            len(reconnect_infos),
+            1,
+            f"Expected exactly 1 reconnect info message, found {len(reconnect_infos)}: {reconnect_infos}",
+        )
+
+        # 4. Unexpected RuntimeError logged at ERROR/EXCEPTION level without terminating daemon
+        loop_errors = [m for m in errors if "Error during remote Root ETag check" in m]
+        self.assertEqual(len(loop_errors), 1)
+        self.assertIn("simulated transient local error", loop_errors[0])
 
 
 if __name__ == "__main__":

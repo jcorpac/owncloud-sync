@@ -5,6 +5,9 @@ import os
 import signal
 import sys
 import threading
+from urllib.parse import urlparse
+
+import requests
 
 from .config import SyncConfig
 from .engine import SyncEngine
@@ -32,11 +35,26 @@ class SyncDaemon:
         self._stop_event = threading.Event()
         self._push_listener: ServerPushListener | None = None
         self._http_server: WebhookAndHealthServer | None = None
+        self._remote_connected: bool = True
 
     def trigger_remote_check(self, source: str = "push") -> None:
         self.engine.stats.push_events_received += 1
         logger.debug("Remote sync check triggered via %s", source)
         self._remote_wake_event.set()
+
+    def _format_network_error(self, exc: Exception) -> str:
+        """Returns a concise, human-readable description of network/DNS errors."""
+        msg = str(exc)
+        host = urlparse(self.config.owncloud_url).netloc or self.config.owncloud_url
+        if "NameResolutionError" in msg or "Temporary failure in name resolution" in msg or "gaierror" in msg:
+            return f"DNS lookup failed for '{host}' (temporary name resolution failure). Will retry automatically."
+        if "ConnectTimeout" in msg or "Connection timed out" in msg:
+            return f"Connection timed out reaching '{host}'. Will retry automatically."
+        if "ConnectionRefusedError" in msg or "Connection refused" in msg:
+            return f"Connection refused by '{host}'. Will retry automatically."
+        if "SSLError" in msg or "CERTIFICATE_VERIFY_FAILED" in msg:
+            return f"TLS/SSL handshake failed connecting to '{host}': {exc}"
+        return f"Network error connecting to '{host}': {exc}"
 
     def run(self) -> None:
         logger.info("Starting ownCloud Zero-Churn Sync Daemon...")
@@ -89,6 +107,21 @@ class SyncDaemon:
                 break
             try:
                 self.engine.sync_from_remote()
+                if not self._remote_connected:
+                    self._remote_connected = True
+                    logger.info("Reconnected successfully to ownCloud server.")
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                if self._remote_connected:
+                    self._remote_connected = False
+                    logger.warning(
+                        "Remote connection lost during Root ETag check: %s",
+                        self._format_network_error(exc),
+                    )
+                else:
+                    logger.debug(
+                        "Still unable to reach remote server: %s",
+                        self._format_network_error(exc),
+                    )
             except Exception as exc:
                 logger.exception("Error during remote Root ETag check: %s", exc)
 
