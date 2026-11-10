@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
+import sys
 import tempfile
+import time
 import tomllib
+import types
 import unittest
 import urllib.error
 import urllib.request
@@ -18,6 +22,7 @@ from owncloud_sync.engine import SyncEngine
 from owncloud_sync.main import SyncDaemon
 from owncloud_sync.push_listener import ServerPushListener, WebhookAndHealthServer
 from owncloud_sync.state import StateDB
+from owncloud_sync.watcher import WATCHED_EVENT_TYPES, LocalSyncWatcher
 from owncloud_sync.webdav import OwnCloudWebDAVClient, RemoteItem, ServerCapabilities
 from test_sync_engine import FakeOwnCloudWebDAVClient
 
@@ -638,6 +643,7 @@ class SkillDrivenQATest(unittest.TestCase):
                 stats_data = json.loads(raw_stats)
                 self.assertEqual(stats_data["files_downloaded"], 4)
                 self.assertIn("files_linked_existing", stats_data)
+                self.assertIn("inotify_overflow_recoveries", stats_data)
 
             # 3. POST /notify without secret -> 401 Unauthorized
             req_unauth = urllib.request.Request(f"{base_url}/notify", method="POST")
@@ -970,6 +976,123 @@ class SkillDrivenQATest(unittest.TestCase):
         self.assertEqual(len(stats_during_sync), 1)
         self.assertEqual(stats_during_sync[0]["files_linked_existing"], 1)
         self.assertEqual(stats_during_sync[0]["files_downloaded"], 3)
+
+    # =========================================================================
+    # 8. Inotify Queue Overflow Prevention & Recovery Tests
+    # =========================================================================
+
+    def test_watcher_schedules_with_watched_event_types_excluding_open_and_close_nowrite(self) -> None:
+        """
+        Verify WATCHED_EVENT_TYPES excludes FileOpenedEvent and FileClosedNoWriteEvent,
+        and LocalSyncWatcher.start() passes event_filter=WATCHED_EVENT_TYPES to Observer.schedule().
+        """
+        self.assertIsNotNone(WATCHED_EVENT_TYPES)
+        assert WATCHED_EVENT_TYPES is not None
+        event_names = {cls.__name__ for cls in WATCHED_EVENT_TYPES}
+        self.assertNotIn("FileOpenedEvent", event_names)
+        self.assertNotIn("FileClosedNoWriteEvent", event_names)
+        self.assertIn("FileCreatedEvent", event_names)
+        self.assertIn("FileModifiedEvent", event_names)
+        self.assertIn("FileClosedEvent", event_names)
+
+        watcher = LocalSyncWatcher(self.engine, debounce_sec=0.05)
+        fake_observer = MagicMock()
+        with patch("owncloud_sync.watcher.Observer", return_value=fake_observer):
+            watcher.start()
+            try:
+                fake_observer.schedule.assert_called_once()
+                _, kwargs = fake_observer.schedule.call_args
+                self.assertEqual(kwargs.get("event_filter"), WATCHED_EVENT_TYPES)
+                self.assertTrue(kwargs.get("recursive"))
+            finally:
+                watcher.stop()
+
+    def test_inotify_overflow_log_handler_triggers_reconcile_local_untracked_and_increments_stats(self) -> None:
+        """
+        Verify that when watchdog logs 'Inotify queue overflowed; filesystem events were lost.',
+        _InotifyOverflowLogHandler records the overflow, and the watcher runs
+        reconcile_local_untracked() after debounce to upload any local files missed during overflow.
+        """
+        self.engine.sync_from_remote()
+        watcher = LocalSyncWatcher(self.engine, debounce_sec=0.05)
+        fake_observer = MagicMock()
+
+        with patch("owncloud_sync.watcher.Observer", return_value=fake_observer):
+            watcher.start()
+            try:
+                # Create a new local file WITHOUT notifying watcher.record_fs_path()
+                # to simulate an inotify event dropped due to kernel queue overflow.
+                missed_file = self.local_dir / "Engineering" / "Backend" / "missed_overflow.py"
+                missed_file.write_bytes(b"print('recovered after overflow')")
+
+                # Emit the exact warning logged by watchdog's InotifyBuffer on IN_Q_OVERFLOW
+                logging.getLogger("watchdog.observers").warning(
+                    "Inotify queue overflowed; filesystem events were lost."
+                )
+
+                # Wait for debounce_loop to process the overflow reconciliation
+                deadline = time.monotonic() + 2.0
+                while (
+                    self.engine.stats.inotify_overflow_recoveries == 0
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.05)
+
+                self.assertEqual(self.engine.stats.inotify_overflow_recoveries, 1)
+                self.assertIn("/Engineering/Backend/missed_overflow.py", self.client.nodes)
+                self.assertEqual(
+                    self.client.nodes["/Engineering/Backend/missed_overflow.py"].content,
+                    b"print('recovered after overflow')",
+                )
+            finally:
+                watcher.stop()
+
+    def test_install_inotify_ignore_pruner_skips_synology_eadir_recycle_and_ocis_space_dirs(self) -> None:
+        """
+        Verify LocalSyncWatcher._install_inotify_ignore_pruner() patches Inotify._add_dir_watch
+        so recursive os.walk prunes @eaDir, #recycle, @tmp, and .space directories instead of
+        registering kernel inotify watches on them or their subdirectories.
+        """
+        # Create valid directories and ignored Synology/oCIS directories
+        (self.local_dir / "Engineering" / "Backend").mkdir(parents=True, exist_ok=True)
+        (self.local_dir / "@eaDir" / "SYNO@thumb" / "nested").mkdir(parents=True, exist_ok=True)
+        (self.local_dir / "#recycle" / "trashed_dir").mkdir(parents=True, exist_ok=True)
+        (self.local_dir / "@tmp" / "scratch").mkdir(parents=True, exist_ok=True)
+        (self.local_dir / ".space" / "meta").mkdir(parents=True, exist_ok=True)
+
+        watched_paths: list[str] = []
+
+        class DummyInotify:
+            def _add_watch(self, path: bytes, mask: int) -> int:
+                watched_paths.append(os.fsdecode(path))
+                return len(watched_paths)
+
+            def _add_dir_watch(self, path: bytes, mask: int, *, recursive: bool) -> None:
+                pass
+
+        fake_inotify_c = types.ModuleType("watchdog.observers.inotify_c")
+        fake_inotify_c.Inotify = DummyInotify  # type: ignore[attr-defined]
+
+        watcher = LocalSyncWatcher(self.engine)
+        with patch.dict(sys.modules, {"watchdog.observers.inotify_c": fake_inotify_c}):
+            watcher._install_inotify_ignore_pruner()
+            dummy = DummyInotify()
+            dummy._add_dir_watch(os.fsencode(str(self.local_dir)), 0xFFF, recursive=True)
+
+        watched_rels = {
+            self.engine.rel_path_for(Path(p))
+            for p in watched_paths
+        }
+        self.assertIn("/", watched_rels)
+        self.assertIn("/Engineering", watched_rels)
+        self.assertIn("/Engineering/Backend", watched_rels)
+        # Verify none of the ignored directories or their nested subdirectories were watched
+        for rel in watched_rels:
+            assert rel is not None
+            self.assertFalse(rel.startswith("/@eaDir"), f"Should not watch @eaDir path: {rel}")
+            self.assertFalse(rel.startswith("/#recycle"), f"Should not watch #recycle path: {rel}")
+            self.assertFalse(rel.startswith("/@tmp"), f"Should not watch @tmp path: {rel}")
+            self.assertFalse(rel.startswith("/.space"), f"Should not watch .space path: {rel}")
 
 
 if __name__ == "__main__":

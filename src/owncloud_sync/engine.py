@@ -31,6 +31,7 @@ class SyncStats:
     local_deletes_pushed_remotely: int = 0
     conflicts_resolved: int = 0
     push_events_received: int = 0
+    inotify_overflow_recoveries: int = 0
     last_root_etag: str = ""
     last_check_timestamp: float = 0.0
     last_sync_timestamp: float = 0.0

@@ -189,6 +189,7 @@ class WebhookAndHealthServer:
                         "local_deletes_pushed_remotely": st.local_deletes_pushed_remotely,
                         "conflicts_resolved": st.conflicts_resolved,
                         "push_events_received": st.push_events_received,
+                        "inotify_overflow_recoveries": st.inotify_overflow_recoveries,
                         "last_root_etag": st.last_root_etag,
                         "last_check_timestamp": st.last_check_timestamp,
                         "last_sync_timestamp": st.last_sync_timestamp,
