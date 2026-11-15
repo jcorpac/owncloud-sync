@@ -1344,6 +1344,246 @@ class SkillDrivenQATest(unittest.TestCase):
         self.assertEqual(len(loop_errors), 1)
         self.assertIn("simulated transient local error", loop_errors[0])
 
+    def test_sync_daemon_format_http_and_read_timeout_errors(self) -> None:
+        """
+        Verify SyncDaemon._format_network_error formats HTTPError (both with Response
+        and message-only) and ReadTimeout cleanly without leaking full URLs or stack traces.
+        """
+        daemon = SyncDaemon(self.config)
+        try:
+            # 1. HTTPError with attached requests.Response (503 Service Unavailable)
+            resp_503 = requests.Response()
+            resp_503.status_code = 503
+            resp_503.reason = "Service Unavailable"
+            resp_503.url = "https://owncloud.example.com/dav/spaces/11111111%2422222222/"
+            err_http_resp = requests.HTTPError(
+                f"503 Server Error: Service Unavailable for url: {resp_503.url}",
+                response=resp_503,
+            )
+            self.assertEqual(
+                daemon._format_network_error(err_http_resp),
+                "Server returned HTTP 503 (Service Unavailable) for 'owncloud.example.com'. Will retry automatically.",
+            )
+
+            # 2. HTTPError without response object (string parsing fallback)
+            err_http_msg = requests.HTTPError(
+                "503 Server Error: Service Unavailable for url: "
+                "https://owncloud.example.com/dav/spaces/11111111%2422222222/"
+            )
+            self.assertEqual(
+                daemon._format_network_error(err_http_msg),
+                "Server returned HTTP 503 (Service Unavailable) for 'owncloud.example.com'. Will retry automatically.",
+            )
+
+            # 3. HTTPError 401 Unauthorized includes auth guidance
+            resp_401 = requests.Response()
+            resp_401.status_code = 401
+            resp_401.reason = "Unauthorized"
+            err_http_401 = requests.HTTPError("401 Client Error: Unauthorized", response=resp_401)
+            msg_401 = daemon._format_network_error(err_http_401)
+            self.assertIn("HTTP 401 (Unauthorized)", msg_401)
+            self.assertIn("(authentication/authorization failed)", msg_401)
+
+            # 4. ReadTimeout formats as connection timeout
+            err_read_timeout = requests.ReadTimeout(
+                "HTTPSConnectionPool(host='owncloud.example.com', port=443): "
+                "Read timed out. (read timeout=60.0)"
+            )
+            self.assertEqual(
+                daemon._format_network_error(err_read_timeout),
+                "Connection timed out reaching 'owncloud.example.com'. Will retry automatically.",
+            )
+        finally:
+            daemon.state.close()
+
+    def test_sync_daemon_handles_http_503_gracefully_without_stack_trace(self) -> None:
+        """
+        Verify SyncDaemon.run() catches requests.HTTPError (e.g. HTTP 503) in both initial
+        reconciliation and the main coordinator loop without logging a Python stack trace
+        (rec.exc_info is None), deduplicates warnings, and recovers upon 200 OK.
+        """
+        # Case A: HTTP 503 during main loop, then recovery
+        daemon_cfg = SyncConfig(
+            owncloud_url="https://owncloud.example.com",
+            username="nasuser",
+            password="super_secret_password_123",
+            local_dir=self.local_dir,
+            state_db_path=self.local_dir.parent / "daemon_http503_state" / "state.db",
+            webhook_host="127.0.0.1",
+            webhook_port=0,
+            root_check_interval_sec=0.01,
+        )
+        daemon = SyncDaemon(daemon_cfg)
+        daemon.client = self.client
+        daemon.engine = SyncEngine(daemon_cfg, daemon.state, self.client)
+
+        resp_503 = requests.Response()
+        resp_503.status_code = 503
+        resp_503.reason = "Service Unavailable"
+        http_503 = requests.HTTPError(
+            "503 Server Error: Service Unavailable for url: https://owncloud.example.com/dav/spaces/secret-space/",
+            response=resp_503,
+        )
+
+        cycle_count = 0
+
+        def loop_503_then_recover() -> bool:
+            nonlocal cycle_count
+            cycle_count += 1
+            daemon._remote_wake_event.set()
+            if cycle_count == 1:
+                return True
+            if cycle_count in (2, 3):
+                raise http_503
+            if cycle_count == 4:
+                return False
+            daemon._stop_event.set()
+            return False
+
+        with (
+            self.assertLogs("owncloud_sync.main", level="DEBUG") as log_ctx,
+            patch.object(
+                daemon.client,
+                "discover_endpoints",
+                return_value=ServerCapabilities(server_product="oCIS", version_string="5.0"),
+            ),
+            patch.object(daemon.engine, "sync_from_remote", side_effect=loop_503_then_recover),
+            patch.object(daemon.watcher, "start"),
+            patch.object(daemon.watcher, "stop"),
+            patch.object(ServerPushListener, "start"),
+            patch.object(ServerPushListener, "stop"),
+        ):
+            try:
+                daemon.run()
+            finally:
+                if daemon._http_server:
+                    daemon._http_server.stop()
+                daemon.watcher.stop()
+                daemon.state.close()
+
+        warnings = [rec for rec in log_ctx.records if rec.levelno == logging.WARNING]
+        debugs = [rec for rec in log_ctx.records if rec.levelno == logging.DEBUG]
+        errors = [rec for rec in log_ctx.records if rec.levelno >= logging.ERROR]
+        infos = [rec.getMessage() for rec in log_ctx.records if rec.levelno == logging.INFO]
+
+        self.assertEqual(errors, [], f"Expected no ERROR/traceback logs for HTTP 503, got: {errors}")
+        self.assertEqual(len(warnings), 1)
+        self.assertIsNone(warnings[0].exc_info)
+        self.assertIn("Server returned HTTP 503 (Service Unavailable) for 'owncloud.example.com'", warnings[0].getMessage())
+        self.assertNotIn("secret-space", warnings[0].getMessage())
+
+        suppressed = [r for r in debugs if "Still unable to reach remote server" in r.getMessage()]
+        self.assertEqual(len(suppressed), 1)
+        self.assertIsNone(suppressed[0].exc_info)
+        self.assertIn("Reconnected successfully to ownCloud server.", infos)
+
+        # Case B: HTTP 503 during initial sync logs WARNING without exc_info and sets _remote_connected = False
+        daemon_cfg_init = SyncConfig(
+            owncloud_url="https://owncloud.example.com",
+            username="nasuser",
+            password="super_secret_password_123",
+            local_dir=self.local_dir,
+            state_db_path=self.local_dir.parent / "daemon_http503_init_state" / "state.db",
+            webhook_host="127.0.0.1",
+            webhook_port=0,
+            root_check_interval_sec=0.01,
+        )
+        daemon_init = SyncDaemon(daemon_cfg_init)
+        init_calls = 0
+
+        def initial_503_then_ok() -> bool:
+            nonlocal init_calls
+            init_calls += 1
+            daemon_init._remote_wake_event.set()
+            if init_calls == 1:
+                raise http_503
+            daemon_init._stop_event.set()
+            return False
+
+        with (
+            self.assertLogs("owncloud_sync.main", level="INFO") as init_log_ctx,
+            patch.object(
+                daemon_init.client,
+                "discover_endpoints",
+                return_value=ServerCapabilities(server_product="oCIS", version_string="5.0"),
+            ),
+            patch.object(daemon_init.engine, "sync_from_remote", side_effect=initial_503_then_ok),
+            patch.object(daemon_init.watcher, "start"),
+            patch.object(daemon_init.watcher, "stop"),
+            patch.object(ServerPushListener, "start"),
+            patch.object(ServerPushListener, "stop"),
+        ):
+            try:
+                daemon_init.run()
+            finally:
+                if daemon_init._http_server:
+                    daemon_init._http_server.stop()
+                daemon_init.watcher.stop()
+                daemon_init.state.close()
+
+        init_warnings = [rec for rec in init_log_ctx.records if rec.levelno == logging.WARNING]
+        init_errors = [rec for rec in init_log_ctx.records if rec.levelno >= logging.ERROR]
+        init_infos = [rec.getMessage() for rec in init_log_ctx.records if rec.levelno == logging.INFO]
+        self.assertEqual(init_errors, [])
+        self.assertEqual(len(init_warnings), 1)
+        self.assertIsNone(init_warnings[0].exc_info)
+        self.assertIn("Initial sync deferred due to remote error", init_warnings[0].getMessage())
+        self.assertIn("HTTP 503 (Service Unavailable)", init_warnings[0].getMessage())
+        self.assertIn("Reconnected successfully to ownCloud server.", init_infos)
+
+    def test_watcher_debounce_loop_catches_http_error_without_traceback_and_retries(self) -> None:
+        """
+        Verify LocalSyncWatcher._debounce_loop() catches requests.HTTPError cleanly at
+        WARNING level without a stack trace (exc_info is None) and re-queues pending paths
+        so they are pushed automatically once the server recovers.
+        """
+        self.engine.sync_from_remote()
+        watcher = LocalSyncWatcher(self.engine, debounce_sec=0.05)
+
+        local_file = self.local_dir / "Finance" / "retry_after_503.txt"
+        local_file.write_bytes(b"important local edit")
+
+        resp_503 = requests.Response()
+        resp_503.status_code = 503
+        resp_503.reason = "Service Unavailable"
+        err_503 = requests.HTTPError("503 Server Error: Service Unavailable", response=resp_503)
+
+        orig_sync_local_paths = self.engine.sync_local_paths
+        attempts = 0
+
+        def fail_once_then_succeed(rel_paths: set[str] | list[str]) -> int:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise err_503
+            return orig_sync_local_paths(rel_paths)
+
+        fake_observer = MagicMock()
+        with (
+            self.assertLogs("owncloud_sync.watcher", level="INFO") as log_ctx,
+            patch("owncloud_sync.watcher.Observer", return_value=fake_observer),
+            patch.object(self.engine, "sync_local_paths", side_effect=fail_once_then_succeed),
+        ):
+            watcher.start()
+            try:
+                watcher.record_fs_path(local_file)
+                deadline = time.monotonic() + 3.0
+                while "/Finance/retry_after_503.txt" not in self.client.nodes and time.monotonic() < deadline:
+                    time.sleep(0.05)
+            finally:
+                watcher.stop()
+
+        self.assertEqual(attempts, 2)
+        self.assertIn("/Finance/retry_after_503.txt", self.client.nodes)
+        self.assertEqual(self.client.nodes["/Finance/retry_after_503.txt"].content, b"important local edit")
+
+        watcher_warnings = [rec for rec in log_ctx.records if rec.levelno == logging.WARNING]
+        watcher_errors = [rec for rec in log_ctx.records if rec.levelno >= logging.ERROR]
+        self.assertEqual(watcher_errors, [])
+        self.assertEqual(len(watcher_warnings), 1)
+        self.assertIsNone(watcher_warnings[0].exc_info)
+        self.assertIn("Error pushing local changes to ownCloud (will retry)", watcher_warnings[0].getMessage())
+
 
 if __name__ == "__main__":
     unittest.main()

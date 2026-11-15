@@ -3,10 +3,13 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import re
 import threading
 import time
 from pathlib import Path
 from typing import Callable
+
+import requests
 
 try:
     from watchdog.events import (
@@ -214,6 +217,13 @@ class LocalSyncWatcher:
             self._worker_thread.join(timeout=5)
             self._worker_thread = None
 
+    @staticmethod
+    def _sanitize_request_error(exc: Exception) -> str:
+        """Strips 'for/with url: ...' suffixes and redacts full URLs from request error strings."""
+        text = re.sub(r"\s+(?:for|with)\s+url:\s+\S+", "", str(exc), flags=re.IGNORECASE)
+        text = re.sub(r"https?://[^\s'\")]+", "<redacted-url>", text)
+        return text.strip()
+
     def flush_now(self) -> int:
         """Immediately flushes all pending local filesystem events (useful for testing/shutdown)."""
         with self._lock:
@@ -225,9 +235,9 @@ class LocalSyncWatcher:
         if ready:
             actions += self.engine.sync_local_paths(ready)
         if overflow:
-            self.engine.stats.inotify_overflow_recoveries += 1
             logger.info("Reconciling local folder after inotify queue overflow...")
             actions += self.engine.reconcile_local_untracked()
+            self.engine.stats.inotify_overflow_recoveries += 1
         return actions
 
     def _debounce_loop(self) -> None:
@@ -255,6 +265,17 @@ class LocalSyncWatcher:
             if ready_paths:
                 try:
                     self.engine.sync_local_paths(ready_paths)
+                except requests.RequestException as exc:
+                    logger.warning(
+                        "Error pushing local changes to ownCloud (will retry): %s",
+                        self._sanitize_request_error(exc),
+                    )
+                    retry_ts = time.monotonic()
+                    with self._lock:
+                        for rel_path in ready_paths:
+                            self._pending.setdefault(rel_path, retry_ts)
+                    if self.on_error:
+                        self.on_error(exc)
                 except Exception as exc:
                     logger.exception("Error pushing local changes to ownCloud: %s", exc)
                     if self.on_error:
@@ -262,11 +283,21 @@ class LocalSyncWatcher:
 
             if run_overflow_reconcile:
                 try:
-                    self.engine.stats.inotify_overflow_recoveries += 1
                     logger.info(
                         "Reconciling local folder after inotify queue overflow to ensure no events were lost..."
                     )
                     self.engine.reconcile_local_untracked()
+                    self.engine.stats.inotify_overflow_recoveries += 1
+                except requests.RequestException as exc:
+                    logger.warning(
+                        "Error during inotify overflow reconciliation (will retry): %s",
+                        self._sanitize_request_error(exc),
+                    )
+                    with self._lock:
+                        if self._overflow_last_seen is None:
+                            self._overflow_last_seen = time.monotonic()
+                    if self.on_error:
+                        self.on_error(exc)
                 except Exception as exc:
                     logger.exception("Error during inotify overflow reconciliation: %s", exc)
                     if self.on_error:

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import signal
 import sys
 import threading
+from http import HTTPStatus
 from urllib.parse import urlparse
 
 import requests
@@ -36,25 +38,94 @@ class SyncDaemon:
         self._push_listener: ServerPushListener | None = None
         self._http_server: WebhookAndHealthServer | None = None
         self._remote_connected: bool = True
+        self._initial_local_reconcile_done: bool = False
 
     def trigger_remote_check(self, source: str = "push") -> None:
         self.engine.stats.push_events_received += 1
         logger.debug("Remote sync check triggered via %s", source)
         self._remote_wake_event.set()
 
+    @staticmethod
+    def _extract_safe_host(url: str) -> str:
+        """Extracts hostname[:port] from a URL while stripping any embedded user:password@ credentials."""
+        parsed = urlparse(url)
+        if parsed.hostname:
+            return f"{parsed.hostname}:{parsed.port}" if parsed.port else parsed.hostname
+        return url.rsplit("@", 1)[-1].split("/", 1)[0]
+
+    @staticmethod
+    def _sanitize_error_text(text: str) -> str:
+        """Strips 'for/with url: ...' suffixes and redacts full URL paths/credentials from error strings."""
+        cleaned = re.sub(r"\s+(?:for|with)\s+url:\s+\S+", "", text, flags=re.IGNORECASE)
+        cleaned = re.sub(
+            r"https?://[^\s'\")]+",
+            lambda m: SyncDaemon._extract_safe_host(m.group(0)),
+            cleaned,
+        )
+        return cleaned.strip()
+
+    @staticmethod
+    def _format_http_error(host: str, exc: requests.HTTPError) -> str:
+        """Formats an HTTP status error cleanly without leaking full URLs or stack traces."""
+        status_code: int | None = None
+        reason = ""
+        if exc.response is not None:
+            status_code = exc.response.status_code
+            reason = (exc.response.reason or "").strip()
+        if status_code is None:
+            msg = str(exc)
+            match = re.search(
+                r"\b([1-5]\d{2})\s+(?:Server|Client)\s+Error:\s*([^:\n]+?)(?:(?::[^\n]*?)?\s+for\s+url:|$)",
+                msg,
+            )
+            if match:
+                status_code = int(match.group(1))
+                if match.group(2):
+                    reason = match.group(2).strip()
+            else:
+                fallback_match = re.search(
+                    r"\b(?:HTTP[/\s]+)?([45]\d{2})\b",
+                    SyncDaemon._sanitize_error_text(msg),
+                )
+                if fallback_match:
+                    status_code = int(fallback_match.group(1))
+        if status_code is not None and not reason:
+            try:
+                reason = HTTPStatus(status_code).phrase
+            except ValueError:
+                reason = ""
+        if status_code is not None:
+            detail = f"HTTP {status_code} ({reason})" if reason else f"HTTP {status_code}"
+            if status_code in (401, 403):
+                return (
+                    f"Server returned {detail} for '{host}' "
+                    "(authentication/authorization failed). Will retry automatically."
+                )
+            return f"Server returned {detail} for '{host}'. Will retry automatically."
+        sanitized = SyncDaemon._sanitize_error_text(str(exc))
+        return f"HTTP error communicating with '{host}': {sanitized}. Will retry automatically."
+
     def _format_network_error(self, exc: Exception) -> str:
-        """Returns a concise, human-readable description of network/DNS errors."""
+        """Returns a concise, human-readable description of network, HTTP, and DNS errors."""
         msg = str(exc)
-        host = urlparse(self.config.owncloud_url).netloc or self.config.owncloud_url
+        host = self._extract_safe_host(self.config.owncloud_url)
+        if isinstance(exc, requests.HTTPError):
+            return self._format_http_error(host, exc)
         if "NameResolutionError" in msg or "Temporary failure in name resolution" in msg or "gaierror" in msg:
             return f"DNS lookup failed for '{host}' (temporary name resolution failure). Will retry automatically."
-        if "ConnectTimeout" in msg or "Connection timed out" in msg:
+        if (
+            isinstance(exc, requests.Timeout)
+            or "ConnectTimeout" in msg
+            or "Connection timed out" in msg
+            or "Read timed out" in msg
+            or "ReadTimeout" in msg
+        ):
             return f"Connection timed out reaching '{host}'. Will retry automatically."
         if "ConnectionRefusedError" in msg or "Connection refused" in msg:
             return f"Connection refused by '{host}'. Will retry automatically."
         if "SSLError" in msg or "CERTIFICATE_VERIFY_FAILED" in msg:
-            return f"TLS/SSL handshake failed connecting to '{host}': {exc}"
-        return f"Network error connecting to '{host}': {exc}"
+            return f"TLS/SSL handshake failed connecting to '{host}': {self._sanitize_error_text(msg)}"
+        return f"Network error connecting to '{host}': {self._sanitize_error_text(msg)}"
 
     def run(self) -> None:
         logger.info("Starting ownCloud Zero-Churn Sync Daemon...")
@@ -84,6 +155,13 @@ class SyncDaemon:
         try:
             self.engine.sync_from_remote()
             self.engine.reconcile_local_untracked()
+            self._initial_local_reconcile_done = True
+        except requests.RequestException as exc:
+            self._remote_connected = False
+            logger.warning(
+                "Initial sync deferred due to remote error (will retry in loop): %s",
+                self._format_network_error(exc),
+            )
         except Exception as exc:
             logger.exception("Initial sync encountered an error (will retry in loop): %s", exc)
 
@@ -107,10 +185,13 @@ class SyncDaemon:
                 break
             try:
                 self.engine.sync_from_remote()
+                if not self._initial_local_reconcile_done:
+                    self.engine.reconcile_local_untracked()
+                    self._initial_local_reconcile_done = True
                 if not self._remote_connected:
                     self._remote_connected = True
                     logger.info("Reconnected successfully to ownCloud server.")
-            except (requests.ConnectionError, requests.Timeout) as exc:
+            except requests.RequestException as exc:
                 if self._remote_connected:
                     self._remote_connected = False
                     logger.warning(
