@@ -176,6 +176,7 @@ class WebhookAndHealthServer:
                     st = parent.engine.stats
                     payload = {
                         "status": "ok",
+                        "sync_direction": parent.config.sync_direction,
                         "tracked_directories": dirs,
                         "tracked_files": files,
                         "root_etag_checks_depth0": st.root_etag_checks,

@@ -52,6 +52,9 @@ class SyncConfig:
     # Local inotify write-settle debounce window in seconds
     local_debounce_sec: float = 2.0
 
+    # Sync direction: "two_way" (default, bidirectional), "download_only" (remote -> local), or "upload_only" (local -> remote)
+    sync_direction: str = "two_way"
+
     # Conflict resolution policy: "keep_both" (default, safe), "remote_wins", or "local_wins"
     conflict_policy: str = "keep_both"
 
@@ -71,6 +74,70 @@ class SyncConfig:
     request_timeout_sec: float = 60.0
 
     ignore_patterns: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORE_PATTERNS))
+
+    def __post_init__(self) -> None:
+        self.sync_direction = self.normalize_sync_direction(self.sync_direction)
+
+    @staticmethod
+    def normalize_sync_direction(value: str) -> str:
+        """Normalizes configured sync direction aliases to 'two_way', 'download_only', or 'upload_only'."""
+        cleaned = (value or "").strip().lower()
+        if not cleaned:
+            return "two_way"
+        if cleaned in {
+            "two_way",
+            "two-way",
+            "twoway",
+            "2way",
+            "2-way",
+            "bidirectional",
+            "bi-directional",
+            "both",
+        }:
+            return "two_way"
+        if cleaned in {
+            "download_only",
+            "download-only",
+            "download",
+            "one_way",
+            "one-way",
+            "oneway",
+            "1way",
+            "1-way",
+            "one_way_download",
+            "one-way-download",
+            "remote_to_local",
+            "remote-to-local",
+            "pull",
+            "pull_only",
+            "pull-only",
+        }:
+            return "download_only"
+        if cleaned in {
+            "upload_only",
+            "upload-only",
+            "upload",
+            "one_way_upload",
+            "one-way-upload",
+            "local_to_remote",
+            "local-to-remote",
+            "push",
+            "push_only",
+            "push-only",
+        }:
+            return "upload_only"
+        raise ValueError(
+            f"Invalid SYNC_DIRECTION={value!r}; must be 'two_way', 'download_only', or 'upload_only' "
+            "(aliases 'bidirectional', 'one_way', 'remote_to_local', 'local_to_remote' are also accepted)."
+        )
+
+    @property
+    def allows_remote_to_local(self) -> bool:
+        return self.sync_direction in {"two_way", "download_only"}
+
+    @property
+    def allows_local_to_remote(self) -> bool:
+        return self.sync_direction in {"two_way", "upload_only"}
 
     @staticmethod
     def _parse_raw_dotenv(dotenv_path: Path | None = None) -> dict[str, str]:
@@ -157,6 +224,13 @@ class SyncConfig:
             if pat not in patterns:
                 patterns.append(pat)
 
+        raw_direction = (
+            _get("SYNC_DIRECTION", "").strip()
+            or _get("SYNC_MODE", "").strip()
+            or "two_way"
+        )
+        sync_direction = cls.normalize_sync_direction(raw_direction)
+
         conflict_policy = _get("SYNC_CONFLICT_POLICY", "keep_both").strip().lower()
         if conflict_policy not in {"keep_both", "remote_wins", "local_wins"}:
             raise ValueError(
@@ -172,6 +246,7 @@ class SyncConfig:
             remote_subpath=cls.normalize_rel_path(remote_subpath),
             root_check_interval_sec=float(_get("SYNC_ROOT_CHECK_INTERVAL_SEC", "30")),
             local_debounce_sec=float(_get("SYNC_LOCAL_DEBOUNCE_SEC", "2.0")),
+            sync_direction=sync_direction,
             conflict_policy=conflict_policy,
             enable_server_push=_get("SYNC_ENABLE_SERVER_PUSH", "true").lower() in {"1", "true", "yes"},
             push_endpoint_override=_get("SYNC_PUSH_ENDPOINT_OVERRIDE", "").strip() or None,

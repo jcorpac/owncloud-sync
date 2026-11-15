@@ -52,10 +52,11 @@ This service combines **four mechanisms** to drop idle churn to virtually zero:
    OWNCLOUD_REMOTE_PATH=/
    NAS_SYNC_PATH=/volume1/owncloud
    NAS_STATE_PATH=/volume1/docker/owncloud-sync/state
+   SYNC_DIRECTION=two_way
    PUID=1026
    PGID=100
    ```
-   *(Tip: To check your DSM user's `PUID` and `PGID`, run `id` over SSH on your Synology NAS. The first DSM admin user is almost always `uid=1026` and `gid=100`.)*
+   *(Set `SYNC_DIRECTION` to `two_way` for bidirectional sync, `download_only` / `one_way` for remote → local mirror, or `upload_only` for local → remote backup. Tip: To check your DSM user's `PUID` and `PGID`, run `id` over SSH on your Synology NAS. The first DSM admin user is almost always `uid=1026` and `gid=100`.)*
 
 ### Step 3: Increase Synology `inotify` Watch Limit (Recommended for Large Trees)
 Synology DSM defaults `fs.inotify.max_user_watches` to `8192`. If your ownCloud folder tree has more than a few thousand folders, add a boot-up task in **DSM Control Panel -> Task Scheduler -> Create -> Triggered Task -> User-defined script**:

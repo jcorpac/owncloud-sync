@@ -93,6 +93,27 @@ class SyncEngine:
             return "/"
         return SyncConfig.normalize_rel_path(rel.as_posix())
 
+    def _ensure_remote_root_seeded(self) -> bool:
+        """Ensures root '/' exists in StateDB so upload_only mode can push changes safely."""
+        if self.state.get("/") is not None:
+            return True
+        root_item = self.client.propfind_depth0("/")
+        if root_item is None:
+            logger.warning("Remote root path %s was not found (404).", self.config.remote_subpath)
+            return False
+        self.stats.last_root_etag = root_item.etag
+        local_root = self.local_path_for("/")
+        stat_mtime = local_root.stat().st_mtime if local_root.exists() else 0.0
+        self.state.upsert(
+            "/",
+            is_dir=True,
+            remote_etag=root_item.etag,
+            remote_file_id=root_item.file_id,
+            local_mtime=stat_mtime,
+            local_size=0,
+        )
+        return True
+
     def sync_from_remote(self, *, force_full_tree: bool = False) -> bool:
         """
         Checks the root folder ETag with a single Depth:0 PROPFIND.
@@ -102,6 +123,24 @@ class SyncEngine:
         with self._sync_lock:
             self.stats.root_etag_checks += 1
             self.stats.last_check_timestamp = time.time()
+
+            if not self.config.allows_remote_to_local:
+                if self.state.get("/") is None:
+                    self._ensure_remote_root_seeded()
+                else:
+                    root_item = self.client.propfind_depth0("/")
+                    if root_item is None:
+                        logger.warning(
+                            "Remote root path %s was not found (404).",
+                            self.config.remote_subpath,
+                        )
+                    else:
+                        self.stats.last_root_etag = root_item.etag
+                logger.debug(
+                    "Skipping remote -> local sync because sync_direction=%s.",
+                    self.config.sync_direction,
+                )
+                return False
 
             root_item = self.client.propfind_depth0("/")
             if root_item is None:
@@ -212,6 +251,8 @@ class SyncEngine:
         ):
             stat = local_file.stat()
             if not self._is_locally_modified(stat.st_mtime, stat.st_size, stored):
+                return
+            if not self.config.allows_local_to_remote:
                 return
             # Remote did not change, but local file was modified -> upload local!
             self._upload_local_file(remote_item.rel_path, local_file)
@@ -329,7 +370,18 @@ class SyncEngine:
         )
 
         if policy == "local_wins":
-            self._upload_local_file(remote_item.rel_path, local_file)
+            if self.config.allows_local_to_remote:
+                self._upload_local_file(remote_item.rel_path, local_file)
+            else:
+                stat = local_file.stat()
+                self.state.upsert(
+                    remote_item.rel_path,
+                    is_dir=False,
+                    remote_etag=remote_item.etag,
+                    remote_file_id=remote_item.file_id,
+                    local_mtime=stat.st_mtime,
+                    local_size=stat.st_size,
+                )
             return
 
         if policy == "remote_wins":
@@ -350,7 +402,11 @@ class SyncEngine:
         self._download_remote_file(remote_item, local_file)
 
         # Also upload the preserved conflict file so both copies exist on ownCloud and NAS
-        if conflict_rel and not self.config.is_ignored(conflict_rel):
+        if (
+            self.config.allows_local_to_remote
+            and conflict_rel
+            and not self.config.is_ignored(conflict_rel)
+        ):
             self._upload_local_file(conflict_rel, conflict_local)
 
     def _download_remote_file(self, remote_item: RemoteItem, local_file: Path) -> None:
@@ -381,11 +437,19 @@ class SyncEngine:
         if not stored.is_dir and local_target.is_file():
             stat = local_target.stat()
             if self._is_locally_modified(stat.st_mtime, stat.st_size, stored):
-                logger.info(
-                    "File %s was deleted remotely but modified locally; re-uploading local copy.",
-                    stored.rel_path,
-                )
-                self._upload_local_file(stored.rel_path, local_target)
+                if self.config.allows_local_to_remote:
+                    logger.info(
+                        "File %s was deleted remotely but modified locally; re-uploading local copy.",
+                        stored.rel_path,
+                    )
+                    self._upload_local_file(stored.rel_path, local_target)
+                else:
+                    self.state.remove_subtree(stored.rel_path)
+                    logger.info(
+                        "File %s was deleted remotely but modified locally; preserving locally without uploading (sync_direction=%s).",
+                        stored.rel_path,
+                        self.config.sync_direction,
+                    )
                 return
 
         if local_target.is_dir():
@@ -432,6 +496,14 @@ class SyncEngine:
 
             self.state.remove_subtree(stored.rel_path)
             if preserved_files:
+                if not self.config.allows_local_to_remote:
+                    logger.info(
+                        "Directory %s was deleted remotely; preserving %d locally modified/untracked file(s) without uploading (sync_direction=%s).",
+                        stored.rel_path,
+                        len(preserved_files),
+                        self.config.sync_direction,
+                    )
+                    return
                 affected_parents: set[str] = set()
                 for frel, fpath in sorted(preserved_files, key=lambda item: item[0]):
                     parent_rel = StateDB.parent_of(frel) or "/"
@@ -461,11 +533,17 @@ class SyncEngine:
         and refreshes ancestor folder ETags so no redundant tree crawl occurs.
         """
         with self._sync_lock:
-            if self.state.get("/") is None:
-                logger.warning(
-                    "Skipping local path push because remote root '/' has not been synced yet."
-                )
+            if not self.config.allows_local_to_remote:
                 return 0
+            if self.state.get("/") is None:
+                if not self.config.allows_remote_to_local:
+                    if not self._ensure_remote_root_seeded():
+                        return 0
+                else:
+                    logger.warning(
+                        "Skipping local path push because remote root '/' has not been synced yet."
+                    )
+                    return 0
             normalized = sorted(
                 {
                     SyncConfig.normalize_rel_path(p)
@@ -527,11 +605,17 @@ class SyncEngine:
     def reconcile_local_untracked(self) -> int:
         """One-time startup check for local files modified or added while the container was stopped."""
         with self._sync_lock:
-            if self.state.get("/") is None:
-                logger.warning(
-                    "Skipping initial local untracked reconciliation because remote root '/' has not been synced yet."
-                )
+            if not self.config.allows_local_to_remote:
                 return 0
+            if self.state.get("/") is None:
+                if not self.config.allows_remote_to_local:
+                    if not self._ensure_remote_root_seeded():
+                        return 0
+                else:
+                    logger.warning(
+                        "Skipping initial local untracked reconciliation because remote root '/' has not been synced yet."
+                    )
+                    return 0
             affected_parents: set[str] = set()
             actions = self._scan_local_subtree("/", affected_parents)
             # Also check if any tracked path was deleted locally while offline (shallowest first)

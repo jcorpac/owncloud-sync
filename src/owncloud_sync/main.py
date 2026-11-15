@@ -132,6 +132,7 @@ class SyncDaemon:
         logger.info("Local sync directory : %s", self.config.local_dir)
         logger.info("Remote ownCloud path : %s", self.config.remote_subpath)
         logger.info("State DB             : %s", self.config.state_db_path)
+        logger.info("Sync direction       : %s", self.config.sync_direction)
 
         # Start health/webhook HTTP server immediately so Docker HEALTHCHECK and /stats
         # work while initial endpoint discovery and initial folder sync are running.
@@ -151,10 +152,11 @@ class SyncDaemon:
 
         # Initial reconciliation:
         # 1. Pull remote state via ETag tree diff
-        # 2. Push any local files added/modified while offline
+        # 2. Push any local files added/modified while offline (when allowed by sync_direction)
         try:
             self.engine.sync_from_remote()
-            self.engine.reconcile_local_untracked()
+            if self.config.allows_local_to_remote:
+                self.engine.reconcile_local_untracked()
             self._initial_local_reconcile_done = True
         except requests.RequestException as exc:
             self._remote_connected = False
@@ -165,16 +167,28 @@ class SyncDaemon:
         except Exception as exc:
             logger.exception("Initial sync encountered an error (will retry in loop): %s", exc)
 
-        # Start local inotify watcher
-        self.watcher.start()
+        # Start local inotify watcher when local -> remote pushes are enabled
+        if self.config.allows_local_to_remote:
+            self.watcher.start()
+        else:
+            logger.info(
+                "Local inotify watcher disabled (sync_direction=%s).",
+                self.config.sync_direction,
+            )
 
-        # Start remote server push listener (if supported by server)
-        self._push_listener = ServerPushListener(
-            self.config,
-            caps,
-            on_push_event=lambda _: self.trigger_remote_check("server_push"),
-        )
-        self._push_listener.start()
+        # Start remote server push listener when remote -> local sync is enabled
+        if self.config.allows_remote_to_local:
+            self._push_listener = ServerPushListener(
+                self.config,
+                caps,
+                on_push_event=lambda _: self.trigger_remote_check("server_push"),
+            )
+            self._push_listener.start()
+        else:
+            logger.info(
+                "Remote server push listener disabled (sync_direction=%s).",
+                self.config.sync_direction,
+            )
 
         # Main coordinator loop: sleeps until woken by a push/webhook event or root_check_interval_sec.
         # Each check sends ONLY ONE Depth:0 PROPFIND on '/' unless the root ETag changed!
@@ -186,7 +200,8 @@ class SyncDaemon:
             try:
                 self.engine.sync_from_remote()
                 if not self._initial_local_reconcile_done:
-                    self.engine.reconcile_local_untracked()
+                    if self.config.allows_local_to_remote:
+                        self.engine.reconcile_local_untracked()
                     self._initial_local_reconcile_done = True
                 if not self._remote_connected:
                     self._remote_connected = True

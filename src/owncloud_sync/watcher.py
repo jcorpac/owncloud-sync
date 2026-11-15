@@ -153,6 +153,8 @@ class LocalSyncWatcher:
         Inotify._owncloud_sync_patched = True  # type: ignore[attr-defined]
 
     def record_fs_path(self, local_path: Path) -> None:
+        if not self.engine.config.allows_local_to_remote:
+            return
         rel_path = self.engine.rel_path_for(local_path)
         if not rel_path or rel_path == "/":
             return
@@ -167,6 +169,8 @@ class LocalSyncWatcher:
 
     def record_overflow(self) -> None:
         """Marks that the kernel inotify queue overflowed so a full local tree scan runs after debounce."""
+        if not self.engine.config.allows_local_to_remote:
+            return
         with self._lock:
             self._overflow_last_seen = time.monotonic()
         self._wake_event.set()
@@ -226,6 +230,8 @@ class LocalSyncWatcher:
 
     def flush_now(self) -> int:
         """Immediately flushes all pending local filesystem events (useful for testing/shutdown)."""
+        if not self.engine.config.allows_local_to_remote:
+            return 0
         with self._lock:
             ready = set(self._pending.keys())
             self._pending.clear()
