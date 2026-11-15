@@ -41,7 +41,7 @@ If you already have **Synology Cloud Sync** syncing the target folder:
 Clone the repository (via SSH or terminal) or copy the project files into your Docker directory, for example `/volume1/docker/owncloud-sync`:
 
 ```bash
-git clone <your-repo-url> owncloud-sync
+git clone https://github.com/jcorpac/owncloud-sync.git owncloud-sync
 cd owncloud-sync
 ```
 
