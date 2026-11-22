@@ -32,6 +32,7 @@ class SyncDaemon:
         self.watcher = LocalSyncWatcher(
             self.engine,
             debounce_sec=config.local_debounce_sec,
+            error_formatter=self._format_network_error,
         )
         self._remote_wake_event = threading.Event()
         self._stop_event = threading.Event()
@@ -83,9 +84,14 @@ class SyncDaemon:
                 if match.group(2):
                     reason = match.group(2).strip()
             else:
+                sanitized_msg = SyncDaemon._sanitize_error_text(msg)
                 fallback_match = re.search(
-                    r"\b(?:HTTP[/\s]+)?([45]\d{2})\b",
-                    SyncDaemon._sanitize_error_text(msg),
+                    r"\bHTTP(?:/1\.[01]|/2(?:\.0)?)?[/\s]+([1-5]\d{2})\b",
+                    sanitized_msg,
+                    flags=re.IGNORECASE,
+                ) or re.search(
+                    r"(?<!port=)(?<!port:\s)(?<!port\s)(?<![.\d])([45]\d{2})(?!\d)",
+                    sanitized_msg,
                 )
                 if fallback_match:
                     status_code = int(fallback_match.group(1))
@@ -160,6 +166,7 @@ class SyncDaemon:
             self._initial_local_reconcile_done = True
         except requests.RequestException as exc:
             self._remote_connected = False
+            self.watcher.notify_remote_disconnected()
             logger.warning(
                 "Initial sync deferred due to remote error (will retry in loop): %s",
                 self._format_network_error(exc),
@@ -205,10 +212,12 @@ class SyncDaemon:
                     self._initial_local_reconcile_done = True
                 if not self._remote_connected:
                     self._remote_connected = True
+                    self.watcher.notify_remote_reconnected()
                     logger.info("Reconnected successfully to ownCloud server.")
             except requests.RequestException as exc:
                 if self._remote_connected:
                     self._remote_connected = False
+                    self.watcher.notify_remote_disconnected()
                     logger.warning(
                         "Remote connection lost during Root ETag check: %s",
                         self._format_network_error(exc),

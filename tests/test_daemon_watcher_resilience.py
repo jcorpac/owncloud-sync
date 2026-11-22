@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -785,6 +786,241 @@ class DaemonAndWatcherResilienceTest(unittest.TestCase):
             self.assertNotIn("secret.txt", watcher_msg)
         finally:
             daemon.state.close()
+
+    def test_watcher_exponential_backoff_and_warning_deduplication_on_503(self) -> None:
+        """Consecutive 503 failures back off exponentially, log only one WARNING until recovery, and reset after recovery."""
+        self.engine.sync_from_remote()
+        watcher = LocalSyncWatcher(
+            self.engine,
+            debounce_sec=0.02,
+            retry_initial_backoff_sec=0.1,
+            retry_max_backoff_sec=0.4,
+        )
+
+        target_file = self.local_dir / "Finance" / "backoff_503.txt"
+        target_file.write_bytes(b"phase-1")
+        err_503 = self._make_http_error(503, "Service Unavailable")
+        orig_sync_local = self.engine.sync_local_paths
+        attempt_times: list[float] = []
+        fail_remaining = 3
+
+        def controlled_sync(rel_paths: set[str] | list[str]) -> int:
+            nonlocal fail_remaining
+            attempt_times.append(time.monotonic())
+            if fail_remaining > 0:
+                fail_remaining -= 1
+                raise err_503
+            return orig_sync_local(rel_paths)
+
+        fake_observer = MagicMock()
+        with (
+            patch("owncloud_sync.watcher.Observer", return_value=fake_observer),
+            patch.object(self.engine, "sync_local_paths", side_effect=controlled_sync),
+        ):
+            watcher.start()
+            try:
+                with self.assertLogs("owncloud_sync.watcher", level="DEBUG") as phase1_logs:
+                    watcher.record_fs_path(target_file)
+                    deadline = time.monotonic() + 5.0
+                    while "/Finance/backoff_503.txt" not in self.client.nodes and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    # Wait briefly for _record_retry_success to emit recovery log
+                    time.sleep(0.05)
+
+                self.assertIn("/Finance/backoff_503.txt", self.client.nodes)
+                self.assertEqual(len(attempt_times), 4)
+                gap1 = attempt_times[1] - attempt_times[0]
+                gap2 = attempt_times[2] - attempt_times[1]
+                gap3 = attempt_times[3] - attempt_times[2]
+                self.assertGreaterEqual(gap1, 0.07)
+                self.assertGreaterEqual(gap2, 0.15)
+                self.assertGreaterEqual(gap3, 0.30)
+                self.assertGreater(gap2, gap1)
+                self.assertGreater(gap3, gap2)
+
+                p1_warnings = [r for r in phase1_logs.records if r.levelno == logging.WARNING]
+                p1_debugs = [
+                    r for r in phase1_logs.records
+                    if r.levelno == logging.DEBUG and "Still unable to push local changes" in r.getMessage()
+                ]
+                p1_infos = [r.getMessage() for r in phase1_logs.records if r.levelno == logging.INFO]
+                self.assertEqual(len(p1_warnings), 1)
+                self.assertEqual(len(p1_debugs), 2)
+                self.assertIn("Local change push recovered; ownCloud server is reachable again.", p1_infos)
+
+                # Phase 2: after recovery, backoff and warning state reset for subsequent failures
+                attempt_times.clear()
+                fail_remaining = 1
+                second_file = self.local_dir / "Finance" / "backoff_503_second.txt"
+                second_file.write_bytes(b"phase-2")
+                with self.assertLogs("owncloud_sync.watcher", level="DEBUG") as phase2_logs:
+                    watcher.record_fs_path(second_file)
+                    deadline = time.monotonic() + 3.0
+                    while "/Finance/backoff_503_second.txt" not in self.client.nodes and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    time.sleep(0.05)
+
+                self.assertIn("/Finance/backoff_503_second.txt", self.client.nodes)
+                self.assertEqual(len(attempt_times), 2)
+                self.assertLess(attempt_times[1] - attempt_times[0], 0.30)
+                p2_warnings = [r for r in phase2_logs.records if r.levelno == logging.WARNING]
+                p2_infos = [r.getMessage() for r in phase2_logs.records if r.levelno == logging.INFO]
+                self.assertEqual(len(p2_warnings), 1)
+                self.assertIn("Local change push recovered; ownCloud server is reachable again.", p2_infos)
+            finally:
+                watcher.stop()
+
+    def test_watcher_respects_http_503_retry_after_header(self) -> None:
+        """HTTP 503 with Retry-After header delays the next attempt at least as long as Retry-After."""
+        self.engine.sync_from_remote()
+        watcher = LocalSyncWatcher(
+            self.engine,
+            debounce_sec=0.02,
+            retry_initial_backoff_sec=0.05,
+            retry_max_backoff_sec=1.0,
+        )
+
+        target_file = self.local_dir / "Finance" / "retry_after.txt"
+        target_file.write_bytes(b"retry-after-content")
+        err_503 = self._make_http_error(503, "Service Unavailable")
+        assert err_503.response is not None
+        err_503.response.headers["Retry-After"] = "0.3"
+
+        orig_sync_local = self.engine.sync_local_paths
+        attempt_times: list[float] = []
+
+        def fail_once_with_retry_after(rel_paths: set[str] | list[str]) -> int:
+            attempt_times.append(time.monotonic())
+            if len(attempt_times) == 1:
+                raise err_503
+            return orig_sync_local(rel_paths)
+
+        fake_observer = MagicMock()
+        with (
+            self.assertLogs("owncloud_sync.watcher", level="INFO"),
+            patch("owncloud_sync.watcher.Observer", return_value=fake_observer),
+            patch.object(self.engine, "sync_local_paths", side_effect=fail_once_with_retry_after),
+        ):
+            watcher.start()
+            try:
+                watcher.record_fs_path(target_file)
+                deadline = time.monotonic() + 3.0
+                while "/Finance/retry_after.txt" not in self.client.nodes and time.monotonic() < deadline:
+                    time.sleep(0.02)
+            finally:
+                watcher.stop()
+
+        self.assertIn("/Finance/retry_after.txt", self.client.nodes)
+        self.assertEqual(len(attempt_times), 2)
+        self.assertGreaterEqual(attempt_times[1] - attempt_times[0], 0.25)
+
+    def test_sync_daemon_reconnect_wakes_backed_off_watcher_and_formats_watcher_errors(self) -> None:
+        """SyncDaemon wires formatted errors into watcher and triggers disconnect/reconnect wakeups."""
+        daemon = self._new_daemon("daemon_watcher_coord_state")
+        try:
+            self.assertIsNotNone(daemon.watcher.error_formatter)
+            err_503 = self._make_http_error(503, "Service Unavailable")
+            assert daemon.watcher.error_formatter is not None
+            formatted_503 = daemon.watcher.error_formatter(err_503)
+            self.assertIn("Server returned HTTP 503 (Service Unavailable) for 'owncloud.example.com'", formatted_503)
+            self.assertNotIn("11111111-secret-space", formatted_503)
+
+            # Verify SyncDaemon calls notify_remote_disconnected and notify_remote_reconnected
+            calls = 0
+
+            def fail_then_recover() -> bool:
+                nonlocal calls
+                calls += 1
+                daemon._remote_wake_event.set()
+                if calls == 1:
+                    return True
+                if calls == 2:
+                    raise err_503
+                if calls == 3:
+                    return False
+                daemon._stop_event.set()
+                return False
+
+            with (
+                self.assertLogs("owncloud_sync.main", level="INFO"),
+                patch.object(
+                    daemon.client,
+                    "discover_endpoints",
+                    return_value=ServerCapabilities(server_product="oCIS", version_string="5.0"),
+                ),
+                patch.object(daemon.engine, "sync_from_remote", side_effect=fail_then_recover),
+                patch.object(daemon.watcher, "start"),
+                patch.object(daemon.watcher, "stop"),
+                patch.object(daemon.watcher, "notify_remote_disconnected", wraps=daemon.watcher.notify_remote_disconnected) as mock_disc,
+                patch.object(daemon.watcher, "notify_remote_reconnected", wraps=daemon.watcher.notify_remote_reconnected) as mock_reconn,
+                patch.object(ServerPushListener, "start"),
+                patch.object(ServerPushListener, "stop"),
+            ):
+                daemon.run()
+
+            self.assertEqual(mock_disc.call_count, 1)
+            self.assertEqual(mock_reconn.call_count, 1)
+        finally:
+            if daemon._http_server:
+                daemon._http_server.stop()
+            daemon.state.close()
+
+        # Verify notify_remote_reconnected clears a long backoff and wakes watcher immediately
+        self.engine.sync_from_remote()
+        daemon2 = self._new_daemon("daemon_watcher_wakeup_state")
+        try:
+            watcher = LocalSyncWatcher(
+                self.engine,
+                debounce_sec=0.02,
+                error_formatter=daemon2._format_network_error,
+                retry_initial_backoff_sec=60.0,
+                retry_max_backoff_sec=60.0,
+            )
+            target_file = self.local_dir / "Finance" / "woken_by_daemon.txt"
+            target_file.write_bytes(b"wake-up")
+            orig_sync_local = self.engine.sync_local_paths
+            attempts = 0
+            first_failed = threading.Event()
+
+            def fail_once_then_succeed(rel_paths: set[str] | list[str]) -> int:
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    first_failed.set()
+                    raise err_503
+                return orig_sync_local(rel_paths)
+
+            fake_observer = MagicMock()
+            with (
+                self.assertLogs("owncloud_sync.watcher", level="INFO") as watcher_logs,
+                patch("owncloud_sync.watcher.Observer", return_value=fake_observer),
+                patch.object(self.engine, "sync_local_paths", side_effect=fail_once_then_succeed),
+            ):
+                watcher.start()
+                try:
+                    watcher.record_fs_path(target_file)
+                    self.assertTrue(first_failed.wait(timeout=2.0))
+                    # Allow failure handler to finish entering 60s backoff
+                    time.sleep(0.05)
+                    start_wake = time.monotonic()
+                    watcher.notify_remote_reconnected()
+                    deadline = time.monotonic() + 2.0
+                    while "/Finance/woken_by_daemon.txt" not in self.client.nodes and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    elapsed_after_wake = time.monotonic() - start_wake
+                finally:
+                    watcher.stop()
+
+            self.assertIn("/Finance/woken_by_daemon.txt", self.client.nodes)
+            self.assertEqual(attempts, 2)
+            self.assertLess(elapsed_after_wake, 1.0)
+            warnings = [r.getMessage() for r in watcher_logs.records if r.levelno == logging.WARNING]
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("Server returned HTTP 503 (Service Unavailable) for 'owncloud.example.com'", warnings[0])
+            self.assertNotIn("HTTPSConnectionPool", warnings[0])
+            self.assertNotIn("11111111-secret-space", warnings[0])
+        finally:
+            daemon2.state.close()
 
 
 if __name__ == "__main__":
