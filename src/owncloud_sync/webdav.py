@@ -80,6 +80,10 @@ class OwnCloudWebDAVClient:
         self.delete_requests: int = 0
         self.mkcol_requests: int = 0
 
+    def close(self) -> None:
+        """Closes the underlying HTTP session and releases pooled connections."""
+        self.session.close()
+
     def _url_for(self, rel_path: str) -> str:
         norm = SyncConfig.normalize_rel_path(rel_path)
         if norm == "/":

@@ -2,16 +2,18 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
 import re
 import signal
 import sys
 import threading
+import time
 from http import HTTPStatus
 from urllib.parse import urlparse
 
 import requests
 
-from .config import SyncConfig
+from .config import VALID_LOG_LEVELS, SyncConfig
 from .engine import SyncEngine
 from .push_listener import ServerPushListener, WebhookAndHealthServer
 from .state import StateDB
@@ -19,6 +21,49 @@ from .watcher import LocalSyncWatcher
 from .webdav import OwnCloudWebDAVClient
 
 logger = logging.getLogger(__name__)
+
+
+class _SignalSafeEvent:
+    """Lock-free signal-safe event primitive whose set()/is_set() never acquire a blocking lock."""
+
+    def __init__(self) -> None:
+        self._flag = False
+        self._queue: queue.SimpleQueue[None] = queue.SimpleQueue()
+
+    def set(self) -> None:
+        was_set = self._flag
+        self._flag = True
+        if not was_set or self._queue.empty():
+            self._queue.put_nowait(None)
+
+    def is_set(self) -> bool:
+        return self._flag
+
+    def clear(self) -> None:
+        self._flag = False
+        while not self._flag:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self._flag:
+            return True
+        if timeout is not None and timeout <= 0:
+            return self._flag
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not self._flag:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                return self._flag
+            try:
+                self._queue.get(timeout=remaining)
+            except queue.Empty:
+                return self._flag
+        if self._flag and self._queue.empty():
+            self._queue.put_nowait(None)
+        return True
 
 
 class SyncDaemon:
@@ -34,12 +79,15 @@ class SyncDaemon:
             debounce_sec=config.local_debounce_sec,
             error_formatter=self._format_network_error,
         )
-        self._remote_wake_event = threading.Event()
-        self._stop_event = threading.Event()
+        self._remote_wake_event = _SignalSafeEvent()
+        self._stop_event = _SignalSafeEvent()
         self._push_listener: ServerPushListener | None = None
         self._http_server: WebhookAndHealthServer | None = None
         self._remote_connected: bool = True
         self._initial_local_reconcile_done: bool = False
+        self._running_thread: threading.Thread | None = None
+        self._cleanup_lock = threading.RLock()
+        self._cleaned_up: bool = False
 
     def trigger_remote_check(self, source: str = "push") -> None:
         self.engine.stats.push_events_received += 1
@@ -134,121 +182,182 @@ class SyncDaemon:
         return f"Network error connecting to '{host}': {self._sanitize_error_text(msg)}"
 
     def run(self) -> None:
-        logger.info("Starting ownCloud Zero-Churn Sync Daemon...")
-        logger.info("Local sync directory : %s", self.config.local_dir)
-        logger.info("Remote ownCloud path : %s", self.config.remote_subpath)
-        logger.info("State DB             : %s", self.config.state_db_path)
-        logger.info("Sync direction       : %s", self.config.sync_direction)
-
-        # Start health/webhook HTTP server immediately so Docker HEALTHCHECK and /stats
-        # work while initial endpoint discovery and initial folder sync are running.
-        self._http_server = WebhookAndHealthServer(
-            self.config,
-            self.engine,
-            on_trigger=self.trigger_remote_check,
-        )
-        self._http_server.start()
-
-        caps = self.client.discover_endpoints()
-        logger.info(
-            "Connected to %s %s",
-            caps.server_product,
-            caps.version_string or "(version hidden)",
-        )
-
-        # Initial reconciliation:
-        # 1. Pull remote state via ETag tree diff
-        # 2. Push any local files added/modified while offline (when allowed by sync_direction)
+        # Publish _running_thread BEFORE checking _stop_event (paired with stop()'s
+        # _stop_event.set() before reading _running_thread) to prevent a startup TOCTOU race.
+        self._running_thread = threading.current_thread()
         try:
-            self.engine.sync_from_remote()
-            if self.config.allows_local_to_remote:
-                self.engine.reconcile_local_untracked()
-            self._initial_local_reconcile_done = True
-        except requests.RequestException as exc:
-            self._remote_connected = False
-            self.watcher.notify_remote_disconnected()
-            logger.warning(
-                "Initial sync deferred due to remote error (will retry in loop): %s",
-                self._format_network_error(exc),
-            )
-        except Exception as exc:
-            logger.exception("Initial sync encountered an error (will retry in loop): %s", exc)
-
-        # Start local inotify watcher when local -> remote pushes are enabled
-        if self.config.allows_local_to_remote:
-            self.watcher.start()
-        else:
-            logger.info(
-                "Local inotify watcher disabled (sync_direction=%s).",
-                self.config.sync_direction,
-            )
-
-        # Start remote server push listener when remote -> local sync is enabled
-        if self.config.allows_remote_to_local:
-            self._push_listener = ServerPushListener(
-                self.config,
-                caps,
-                on_push_event=lambda _: self.trigger_remote_check("server_push"),
-            )
-            self._push_listener.start()
-        else:
-            logger.info(
-                "Remote server push listener disabled (sync_direction=%s).",
-                self.config.sync_direction,
-            )
-
-        # Main coordinator loop: sleeps until woken by a push/webhook event or root_check_interval_sec.
-        # Each check sends ONLY ONE Depth:0 PROPFIND on '/' unless the root ETag changed!
-        while not self._stop_event.is_set():
-            self._remote_wake_event.wait(timeout=self.config.root_check_interval_sec)
-            self._remote_wake_event.clear()
             if self._stop_event.is_set():
-                break
-            try:
-                self.engine.sync_from_remote()
-                if not self._initial_local_reconcile_done:
-                    if self.config.allows_local_to_remote:
+                return
+            logger.info("Starting ownCloud Zero-Churn Sync Daemon...")
+            logger.info("Local sync directory : %s", self.config.local_dir)
+            logger.info("Remote ownCloud path : %s", self.config.remote_subpath)
+            logger.info("State DB             : %s", self.config.state_db_path)
+            logger.info("Sync direction       : %s", self.config.sync_direction)
+
+            # Start health/webhook HTTP server immediately so Docker HEALTHCHECK and /stats
+            # work while initial endpoint discovery and initial folder sync are running.
+            self._http_server = WebhookAndHealthServer(
+                self.config,
+                self.engine,
+                on_trigger=self.trigger_remote_check,
+            )
+            self._http_server.start()
+
+            if self._stop_event.is_set():
+                return
+
+            caps = self.client.discover_endpoints()
+            logger.info(
+                "Connected to %s %s",
+                caps.server_product,
+                caps.version_string or "(version hidden)",
+            )
+
+            # Initial reconciliation:
+            # 1. Pull remote state via ETag tree diff
+            # 2. Push any local files added/modified while offline (when allowed by sync_direction)
+            if not self._stop_event.is_set():
+                try:
+                    self.engine.sync_from_remote()
+                    if self.config.allows_local_to_remote and not self._stop_event.is_set():
                         self.engine.reconcile_local_untracked()
                     self._initial_local_reconcile_done = True
-                if not self._remote_connected:
-                    self._remote_connected = True
-                    self.watcher.notify_remote_reconnected()
-                    logger.info("Reconnected successfully to ownCloud server.")
-            except requests.RequestException as exc:
-                if self._remote_connected:
+                except requests.RequestException as exc:
                     self._remote_connected = False
                     self.watcher.notify_remote_disconnected()
                     logger.warning(
-                        "Remote connection lost during Root ETag check: %s",
+                        "Initial sync deferred due to remote error (will retry in loop): %s",
                         self._format_network_error(exc),
                     )
-                else:
-                    logger.debug(
-                        "Still unable to reach remote server: %s",
-                        self._format_network_error(exc),
-                    )
-            except Exception as exc:
-                logger.exception("Error during remote Root ETag check: %s", exc)
+                except Exception as exc:
+                    logger.exception("Initial sync encountered an error (will retry in loop): %s", exc)
 
-    def stop(self) -> None:
-        if self._stop_event.is_set():
-            return
-        logger.info("Shutting down sync daemon gracefully...")
+            # Start local inotify watcher when local -> remote pushes are enabled
+            if not self._stop_event.is_set():
+                if self.config.allows_local_to_remote:
+                    self.watcher.start()
+                else:
+                    logger.info(
+                        "Local inotify watcher disabled (sync_direction=%s).",
+                        self.config.sync_direction,
+                    )
+
+                # Start remote server push listener when remote -> local sync is enabled
+                if self.config.allows_remote_to_local:
+                    self._push_listener = ServerPushListener(
+                        self.config,
+                        caps,
+                        on_push_event=lambda _: self.trigger_remote_check("server_push"),
+                    )
+                    self._push_listener.start()
+                else:
+                    logger.info(
+                        "Remote server push listener disabled (sync_direction=%s).",
+                        self.config.sync_direction,
+                    )
+
+            # Main coordinator loop: sleeps until woken by a push/webhook event or root_check_interval_sec.
+            # Each check sends ONLY ONE Depth:0 PROPFIND on '/' unless the root ETag changed!
+            while not self._stop_event.is_set():
+                self._remote_wake_event.wait(timeout=self.config.root_check_interval_sec)
+                self._remote_wake_event.clear()
+                if self._stop_event.is_set():
+                    break
+                try:
+                    self.engine.sync_from_remote()
+                    if not self._initial_local_reconcile_done and not self._stop_event.is_set():
+                        if self.config.allows_local_to_remote:
+                            self.engine.reconcile_local_untracked()
+                        self._initial_local_reconcile_done = True
+                    if not self._remote_connected:
+                        self._remote_connected = True
+                        self.watcher.notify_remote_reconnected()
+                        logger.info("Reconnected successfully to ownCloud server.")
+                except requests.RequestException as exc:
+                    if self._remote_connected:
+                        self._remote_connected = False
+                        self.watcher.notify_remote_disconnected()
+                        logger.warning(
+                            "Remote connection lost during Root ETag check: %s",
+                            self._format_network_error(exc),
+                        )
+                    else:
+                        logger.debug(
+                            "Still unable to reach remote server: %s",
+                            self._format_network_error(exc),
+                        )
+                except Exception as exc:
+                    logger.exception("Error during remote Root ETag check: %s", exc)
+        finally:
+            try:
+                self._cleanup_resources()
+            finally:
+                self._running_thread = None
+
+    def request_stop(self) -> None:
+        """Signal-safe shutdown trigger: only sets wakeup events without acquiring locks or doing I/O."""
         self._stop_event.set()
         self._remote_wake_event.set()
-        if self._push_listener:
-            self._push_listener.stop()
-        if self._http_server:
-            self._http_server.stop()
-        self.watcher.stop()
-        self.state.close()
-        logger.info("Sync daemon stopped.")
+
+    def _cleanup_resources(self) -> None:
+        """Idempotently stops background threads, flushes pending local changes, and closes HTTP client and StateDB."""
+        with self._cleanup_lock:
+            if self._cleaned_up:
+                return
+            self._cleaned_up = True
+
+            logger.info("Shutting down sync daemon gracefully...")
+            if self._push_listener:
+                try:
+                    self._push_listener.stop()
+                except Exception as exc:
+                    logger.warning("Error stopping server push listener during shutdown: %s", exc)
+            if self._http_server:
+                try:
+                    self._http_server.stop()
+                except Exception as exc:
+                    logger.warning("Error stopping health/webhook HTTP server during shutdown: %s", exc)
+            # Stop the observer and worker thread FIRST so no concurrent flush/event-drop race occurs.
+            try:
+                self.watcher.stop()
+            except Exception as exc:
+                logger.warning("Error stopping local watcher during shutdown: %s", exc)
+            if (
+                self.config.allows_local_to_remote
+                and self._remote_connected
+                and self.watcher.has_pending_events()
+            ):
+                try:
+                    self.watcher.flush_now()
+                except requests.RequestException as exc:
+                    logger.warning(
+                        "Unable to flush pending local changes during shutdown: %s",
+                        self._format_network_error(exc),
+                    )
+                except Exception as exc:
+                    logger.warning("Unable to flush pending local changes during shutdown: %s", exc)
+            try:
+                self.client.close()
+            except Exception as exc:
+                logger.warning("Error closing WebDAV HTTP client during shutdown: %s", exc)
+            try:
+                self.state.close()
+            except Exception as exc:
+                logger.warning("Error closing StateDB during shutdown: %s", exc)
+            logger.info("Sync daemon stopped.")
+
+    def stop(self) -> None:
+        """Signals the daemon to stop and cleans up resources immediately if run() is not currently active."""
+        self.request_stop()
+        running_thread = self._running_thread
+        if running_thread is None or not running_thread.is_alive():
+            self._cleanup_resources()
 
 
 def main() -> None:
-    log_level = os.environ.get("LOG_LEVEL", "INFO").upper()
+    raw_initial_level = os.environ.get("LOG_LEVEL", "INFO").strip().upper() or "INFO"
     logging.basicConfig(
-        level=getattr(logging, log_level, logging.INFO),
+        level=VALID_LOG_LEVELS.get(raw_initial_level, logging.INFO),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
 
@@ -258,11 +367,13 @@ def main() -> None:
         logger.error("Configuration error: %s", exc)
         sys.exit(2)
 
+    logging.getLogger().setLevel(VALID_LOG_LEVELS[config.log_level])
+
     daemon = SyncDaemon(config)
 
-    def _handle_signal(signum: int, _frame: object) -> None:
-        logger.info("Received signal %d", signum)
-        daemon.stop()
+    def _handle_signal(_signum: int, _frame: object) -> None:
+        # Must remain async-signal-safe: never log, acquire locks, join threads, or close SQLite here.
+        daemon.request_stop()
 
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)

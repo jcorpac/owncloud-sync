@@ -360,6 +360,11 @@ class LocalSyncWatcher:
         if has_pending:
             self._wake_event.set()
 
+    def has_pending_events(self) -> bool:
+        """Returns True if there are buffered local filesystem events or an overflow pending flush."""
+        with self._lock:
+            return bool(self._pending or self._overflow_last_seen is not None)
+
     def flush_now(self) -> int:
         """Immediately flushes all pending local filesystem events (useful for testing/shutdown)."""
         if not self.engine.config.allows_local_to_remote:

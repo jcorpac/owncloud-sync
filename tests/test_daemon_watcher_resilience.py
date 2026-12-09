@@ -20,6 +20,7 @@ from owncloud_sync.push_listener import ServerPushListener, WebhookAndHealthServ
 from owncloud_sync.state import StateDB
 from owncloud_sync.watcher import LocalSyncWatcher
 from owncloud_sync.webdav import OwnCloudWebDAVClient, ServerCapabilities
+from _helpers import urlopen_local
 from test_sync_engine import FakeOwnCloudWebDAVClient
 
 
@@ -453,18 +454,18 @@ class DaemonAndWatcherResilienceTest(unittest.TestCase):
             base_url = f"http://127.0.0.1:{server._server.server_port}"
 
             req_notify = urllib.request.Request(f"{base_url}/notify", method="POST")
-            with urllib.request.urlopen(req_notify, timeout=5) as resp:
+            with urlopen_local(req_notify, timeout=5) as resp:
                 self.assertEqual(resp.status, 202)
                 self.assertEqual(json.loads(resp.read().decode("utf-8"))["status"], "triggered")
             self.assertEqual(triggered, ["webhook"])
 
             with self.assertRaises(urllib.error.HTTPError) as get_404:
-                urllib.request.urlopen(f"{base_url}/does-not-exist", timeout=5)
+                urlopen_local(f"{base_url}/does-not-exist", timeout=5)
             self.assertEqual(get_404.exception.code, 404)
 
             req_post_404 = urllib.request.Request(f"{base_url}/does-not-exist", method="POST")
             with self.assertRaises(urllib.error.HTTPError) as post_404:
-                urllib.request.urlopen(req_post_404, timeout=5)
+                urlopen_local(req_post_404, timeout=5)
             self.assertEqual(post_404.exception.code, 404)
         finally:
             server.stop()

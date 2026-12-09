@@ -25,6 +25,7 @@ from owncloud_sync.push_listener import WebhookAndHealthServer
 from owncloud_sync.state import StateDB
 from owncloud_sync.watcher import LocalSyncWatcher, _DebounceHandler
 from owncloud_sync.webdav import ServerCapabilities
+from _helpers import urlopen_local
 from test_sync_engine import FakeOwnCloudWebDAVClient
 
 try:
@@ -441,7 +442,7 @@ class SyncDirectionAdversarialTest(unittest.TestCase):
                 assert server._server is not None
                 base_url = f"http://127.0.0.1:{server._server.server_port}"
 
-                with urllib.request.urlopen(f"{base_url}/stats", timeout=5) as resp:
+                with urlopen_local(f"{base_url}/stats", timeout=5) as resp:
                     raw = resp.read().decode("utf-8")
                     self.assertNotIn("super_secret_pw_123", raw)
                     self.assertNotIn("dl_hook_secret_123", raw)
@@ -449,7 +450,7 @@ class SyncDirectionAdversarialTest(unittest.TestCase):
                     self.assertEqual(stats_data["sync_direction"], "download_only")
 
                 with self.assertRaises(urllib.error.HTTPError) as unauth_err:
-                    urllib.request.urlopen(
+                    urlopen_local(
                         urllib.request.Request(f"{base_url}/notify", method="POST"),
                         timeout=5,
                     )
@@ -460,7 +461,7 @@ class SyncDirectionAdversarialTest(unittest.TestCase):
                     method="POST",
                     headers={"Authorization": "Bearer dl_hook_secret_123"},
                 )
-                with urllib.request.urlopen(req_ok, timeout=5) as resp:
+                with urlopen_local(req_ok, timeout=5) as resp:
                     self.assertEqual(resp.status, 202)
                 self.assertEqual(triggers, ["webhook"])
             finally:
@@ -641,7 +642,7 @@ class SyncDirectionAdversarialTest(unittest.TestCase):
             res = orig_reconcile()
             assert daemon._http_server is not None and daemon._http_server._server is not None
             port = daemon._http_server._server.server_port
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/stats", timeout=2) as resp:
+            with urlopen_local(f"http://127.0.0.1:{port}/stats", timeout=2) as resp:
                 stats_seen.append(json.loads(resp.read().decode("utf-8")))
             return res
 

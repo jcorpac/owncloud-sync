@@ -1,10 +1,24 @@
 from __future__ import annotations
 
 import fnmatch
+import logging
+import math
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
+
+VALID_LOG_LEVELS: dict[str, int] = {
+    "CRITICAL": logging.CRITICAL,
+    "FATAL": logging.FATAL,
+    "ERROR": logging.ERROR,
+    "WARNING": logging.WARNING,
+    "WARN": logging.WARNING,
+    "INFO": logging.INFO,
+    "DEBUG": logging.DEBUG,
+    "NOTSET": logging.NOTSET,
+}
 
 
 DEFAULT_IGNORE_PATTERNS = [
@@ -73,10 +87,60 @@ class SyncConfig:
     verify_tls: bool = True
     request_timeout_sec: float = 60.0
 
+    # Logging verbosity
+    log_level: str = "INFO"
+
     ignore_patterns: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORE_PATTERNS))
 
     def __post_init__(self) -> None:
         self.sync_direction = self.normalize_sync_direction(self.sync_direction)
+        self.conflict_policy = (self.conflict_policy or "").strip().lower()
+        if self.conflict_policy not in {"keep_both", "remote_wins", "local_wins"}:
+            raise ValueError(
+                f"Invalid SYNC_CONFLICT_POLICY={self.conflict_policy!r}; "
+                "must be 'keep_both', 'remote_wins', or 'local_wins'."
+            )
+        if (
+            isinstance(self.root_check_interval_sec, bool)
+            or not isinstance(self.root_check_interval_sec, (int, float))
+            or not math.isfinite(self.root_check_interval_sec)
+            or self.root_check_interval_sec <= 0
+        ):
+            raise ValueError(
+                f"Invalid SYNC_ROOT_CHECK_INTERVAL_SEC={self.root_check_interval_sec!r}; must be > 0."
+            )
+        if (
+            isinstance(self.local_debounce_sec, bool)
+            or not isinstance(self.local_debounce_sec, (int, float))
+            or not math.isfinite(self.local_debounce_sec)
+            or self.local_debounce_sec < 0
+        ):
+            raise ValueError(
+                f"Invalid SYNC_LOCAL_DEBOUNCE_SEC={self.local_debounce_sec!r}; must be >= 0."
+            )
+        if (
+            isinstance(self.request_timeout_sec, bool)
+            or not isinstance(self.request_timeout_sec, (int, float))
+            or not math.isfinite(self.request_timeout_sec)
+            or self.request_timeout_sec <= 0
+        ):
+            raise ValueError(
+                f"Invalid OWNCLOUD_TIMEOUT_SEC={self.request_timeout_sec!r}; must be > 0."
+            )
+        if (
+            isinstance(self.webhook_port, bool)
+            or not isinstance(self.webhook_port, int)
+            or not (0 <= self.webhook_port <= 65535)
+        ):
+            raise ValueError(
+                f"Invalid SYNC_WEBHOOK_PORT={self.webhook_port!r}; must be an integer between 0 and 65535."
+            )
+        self.log_level = (self.log_level or "INFO").strip().upper() or "INFO"
+        if self.log_level not in VALID_LOG_LEVELS:
+            raise ValueError(
+                f"Invalid LOG_LEVEL={self.log_level!r}; must be one of "
+                f"{', '.join(sorted(VALID_LOG_LEVELS))}."
+            )
 
     @staticmethod
     def normalize_sync_direction(value: str) -> str:
@@ -146,14 +210,15 @@ class SyncConfig:
         This prevents Docker Compose or shell variable interpolation from corrupting
         ownCloud Infinite Scale (oCIS) Space URLs (which contain '$') or passwords containing '$'.
         """
-        candidates: list[Path] = []
         if dotenv_path is not None:
-            candidates.append(dotenv_path)
-        env_override = os.environ.get("SYNC_DOTENV_PATH", "").strip()
-        if env_override:
-            candidates.append(Path(env_override))
-        candidates.append(Path("/app/.env"))
-        candidates.append(Path(".env"))
+            candidates: list[Path] = [dotenv_path]
+        else:
+            candidates = []
+            env_override = os.environ.get("SYNC_DOTENV_PATH", "").strip()
+            if env_override:
+                candidates.append(Path(env_override))
+            candidates.append(Path("/app/.env"))
+            candidates.append(Path(".env"))
 
         raw_vars: dict[str, str] = {}
         for path in candidates:
@@ -169,9 +234,23 @@ class SyncConfig:
                     key, val = line.split("=", 1)
                     key = key.strip()
                     val = val.strip()
-                    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-                        val = val[1:-1]
-                    # Also Collapse Docker Compose escaped '$$' into literal '$'
+                    if val and val[0] in ("'", '"'):
+                        quoted_match = re.match(
+                            r"^(?:'([^']*)'|\"([^\"]*)\")(?:\s*(?:#.*)?)$",
+                            val,
+                        )
+                        if quoted_match:
+                            val = (
+                                quoted_match.group(1)
+                                if quoted_match.group(1) is not None
+                                else quoted_match.group(2)
+                            )
+                        elif len(val) >= 2 and val[0] == val[-1]:
+                            val = val[1:-1]
+                    else:
+                        # Strip unquoted inline comments preceded by whitespace while keeping '#' inside passwords
+                        val = re.sub(r"\s+#.*$", "", val).strip()
+                    # Also collapse Docker Compose escaped '$$' into literal '$'
                     val = val.replace("$$", "$")
                     raw_vars[key] = val
                 break
@@ -191,10 +270,18 @@ class SyncConfig:
             if raw_val is not None:
                 if not env_val:
                     return raw_val
-                if "$" in raw_val and "$" not in env_val:
-                    prefix_before_dollar = raw_val.split("$", 1)[0]
-                    if prefix_before_dollar and env_val.startswith(prefix_before_dollar):
+                if "$" in raw_val and env_val != raw_val:
+                    env_stripped = re.sub(
+                        r"\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*|[0-9])",
+                        "",
+                        raw_val,
+                    )
+                    if env_stripped == env_val:
                         return raw_val
+                    if "$" not in env_val:
+                        prefix_before_dollar = raw_val.split("$", 1)[0]
+                        if prefix_before_dollar and env_val.startswith(prefix_before_dollar):
+                            return raw_val
             if env_val is not None:
                 return env_val.replace("$$", "$")
             if raw_val is not None:
@@ -237,6 +324,20 @@ class SyncConfig:
                 f"Invalid SYNC_CONFLICT_POLICY={conflict_policy!r}; must be 'keep_both', 'remote_wins', or 'local_wins'."
             )
 
+        def _parse_float(key: str, default: str) -> float:
+            raw_num = _get(key, default).strip()
+            try:
+                return float(raw_num)
+            except ValueError as exc:
+                raise ValueError(f"Invalid {key}={raw_num!r}; must be a valid number.") from exc
+
+        def _parse_int(key: str, default: str) -> int:
+            raw_num = _get(key, default).strip()
+            try:
+                return int(raw_num)
+            except ValueError as exc:
+                raise ValueError(f"Invalid {key}={raw_num!r}; must be a valid integer.") from exc
+
         return cls(
             owncloud_url=url,
             username=username,
@@ -244,17 +345,18 @@ class SyncConfig:
             local_dir=local_dir,
             state_db_path=state_db_path,
             remote_subpath=cls.normalize_rel_path(remote_subpath),
-            root_check_interval_sec=float(_get("SYNC_ROOT_CHECK_INTERVAL_SEC", "30")),
-            local_debounce_sec=float(_get("SYNC_LOCAL_DEBOUNCE_SEC", "2.0")),
+            root_check_interval_sec=_parse_float("SYNC_ROOT_CHECK_INTERVAL_SEC", "30"),
+            local_debounce_sec=_parse_float("SYNC_LOCAL_DEBOUNCE_SEC", "2.0"),
             sync_direction=sync_direction,
             conflict_policy=conflict_policy,
             enable_server_push=_get("SYNC_ENABLE_SERVER_PUSH", "true").lower() in {"1", "true", "yes"},
             push_endpoint_override=_get("SYNC_PUSH_ENDPOINT_OVERRIDE", "").strip() or None,
             webhook_host=_get("SYNC_WEBHOOK_HOST", "0.0.0.0"),
-            webhook_port=int(_get("SYNC_WEBHOOK_PORT", "18080")),
+            webhook_port=_parse_int("SYNC_WEBHOOK_PORT", "18080"),
             webhook_secret=_get("SYNC_WEBHOOK_SECRET", "").strip() or None,
             verify_tls=_get("OWNCLOUD_VERIFY_TLS", "true").lower() in {"1", "true", "yes"},
-            request_timeout_sec=float(_get("OWNCLOUD_TIMEOUT_SEC", "60")),
+            request_timeout_sec=_parse_float("OWNCLOUD_TIMEOUT_SEC", "60"),
+            log_level=_get("LOG_LEVEL", "INFO").strip().upper() or "INFO",
             ignore_patterns=patterns,
         )
 

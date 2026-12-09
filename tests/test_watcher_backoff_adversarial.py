@@ -20,6 +20,7 @@ from owncloud_sync.push_listener import ServerPushListener, WebhookAndHealthServ
 from owncloud_sync.state import StateDB
 from owncloud_sync.watcher import LocalSyncWatcher
 from owncloud_sync.webdav import ServerCapabilities
+from _helpers import urlopen_local
 from test_sync_engine import FakeOwnCloudWebDAVClient
 
 
@@ -827,7 +828,7 @@ class WatcherBackoffAndDaemonAdversarialTest(unittest.TestCase):
             try:
                 assert server._server is not None
                 port = server._server.server_port
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/stats", timeout=5) as resp:
+                with urlopen_local(f"http://127.0.0.1:{port}/stats", timeout=5) as resp:
                     raw = resp.read().decode("utf-8")
                     data = json.loads(raw)
                 self.assertEqual(data["status"], "ok")

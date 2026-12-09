@@ -18,6 +18,7 @@ COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY pyproject.toml /app/pyproject.toml
+COPY README.md /app/README.md
 COPY src /app/src
 RUN pip install --no-cache-dir --no-deps .
 
@@ -28,7 +29,7 @@ VOLUME ["/data/sync", "/data/state"]
 EXPOSE 18080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS "http://127.0.0.1:${SYNC_WEBHOOK_PORT:-18080}/health" || exit 1
+    CMD curl --noproxy '*' -fsS "http://127.0.0.1:${SYNC_WEBHOOK_PORT:-18080}/health" || exit 1
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["owncloud-smart-sync"]

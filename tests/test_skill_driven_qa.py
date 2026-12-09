@@ -26,6 +26,7 @@ from owncloud_sync.push_listener import ServerPushListener, WebhookAndHealthServ
 from owncloud_sync.state import StateDB
 from owncloud_sync.watcher import WATCHED_EVENT_TYPES, LocalSyncWatcher
 from owncloud_sync.webdav import OwnCloudWebDAVClient, RemoteItem, ServerCapabilities
+from _helpers import urlopen_local
 from test_sync_engine import FakeOwnCloudWebDAVClient
 
 
@@ -631,13 +632,13 @@ class SkillDrivenQATest(unittest.TestCase):
             base_url = f"http://127.0.0.1:{port}"
 
             # 1. GET /health -> 200 OK
-            with urllib.request.urlopen(f"{base_url}/health", timeout=5) as resp:
+            with urlopen_local(f"{base_url}/health", timeout=5) as resp:
                 self.assertEqual(resp.status, 200)
                 health_data = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(health_data["status"], "ok")
 
             # 2. GET /stats -> 200 OK with telemetry and no leaked secrets
-            with urllib.request.urlopen(f"{base_url}/stats", timeout=5) as resp:
+            with urlopen_local(f"{base_url}/stats", timeout=5) as resp:
                 self.assertEqual(resp.status, 200)
                 raw_stats = resp.read().decode("utf-8")
                 self.assertNotIn("super_secret_password_123", raw_stats)
@@ -650,7 +651,7 @@ class SkillDrivenQATest(unittest.TestCase):
             # 3. POST /notify without secret -> 401 Unauthorized
             req_unauth = urllib.request.Request(f"{base_url}/notify", method="POST")
             with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(req_unauth, timeout=5)
+                urlopen_local(req_unauth, timeout=5)
             self.assertEqual(ctx.exception.code, 401)
             self.assertEqual(len(triggered_sources), 0)
 
@@ -661,7 +662,7 @@ class SkillDrivenQATest(unittest.TestCase):
                 headers={"X-Webhook-Secret": "wrong_secret"},
             )
             with self.assertRaises(urllib.error.HTTPError) as ctx2:
-                urllib.request.urlopen(req_wrong, timeout=5)
+                urlopen_local(req_wrong, timeout=5)
             self.assertEqual(ctx2.exception.code, 401)
             self.assertEqual(len(triggered_sources), 0)
 
@@ -671,7 +672,7 @@ class SkillDrivenQATest(unittest.TestCase):
                 method="POST",
                 headers={"X-Webhook-Secret": "my_webhook_secret_token_456"},
             )
-            with urllib.request.urlopen(req_valid, timeout=5) as resp:
+            with urlopen_local(req_valid, timeout=5) as resp:
                 self.assertEqual(resp.status, 202)
             self.assertEqual(triggered_sources, ["webhook"])
 
@@ -681,7 +682,7 @@ class SkillDrivenQATest(unittest.TestCase):
                 method="POST",
                 headers={"Authorization": "Bearer my_webhook_secret_token_456"},
             )
-            with urllib.request.urlopen(req_bearer, timeout=5) as resp:
+            with urlopen_local(req_bearer, timeout=5) as resp:
                 self.assertEqual(resp.status, 202)
             self.assertEqual(len(triggered_sources), 2)
 
@@ -691,7 +692,7 @@ class SkillDrivenQATest(unittest.TestCase):
                 method="POST",
                 headers={"Authorization": "bearer my_webhook_secret_token_456"},
             )
-            with urllib.request.urlopen(req_lower_bearer, timeout=5) as resp:
+            with urlopen_local(req_lower_bearer, timeout=5) as resp:
                 self.assertEqual(resp.status, 202)
             self.assertEqual(len(triggered_sources), 3)
         finally:
@@ -939,23 +940,24 @@ class SkillDrivenQATest(unittest.TestCase):
         orig_sync_from_remote = daemon.engine.sync_from_remote
 
         def wrapped_sync_from_remote() -> bool:
-            # Verify HTTP server is already started and serving /health BEFORE initial sync finishes
-            assert daemon._http_server is not None
-            assert daemon._http_server._server is not None
-            port = daemon._http_server._server.server_port
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
-                health_status_during_sync.append(resp.status)
+            try:
+                # Verify HTTP server is already started and serving /health BEFORE initial sync finishes
+                assert daemon._http_server is not None
+                assert daemon._http_server._server is not None
+                port = daemon._http_server._server.server_port
+                with urlopen_local(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
+                    health_status_during_sync.append(resp.status)
 
-            result = orig_sync_from_remote()
+                result = orig_sync_from_remote()
 
-            # Query /stats right after sync_from_remote (while still inside initial startup)
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/stats", timeout=5) as resp:
-                stats_during_sync.append(json.loads(resp.read().decode("utf-8")))
-
-            # Signal daemon to stop after initial startup completes so run() exits cleanly
-            daemon._stop_event.set()
-            daemon._remote_wake_event.set()
-            return result
+                # Query /stats right after sync_from_remote (while still inside initial startup)
+                with urlopen_local(f"http://127.0.0.1:{port}/stats", timeout=5) as resp:
+                    stats_during_sync.append(json.loads(resp.read().decode("utf-8")))
+                return result
+            finally:
+                # Always signal daemon to stop after initial startup completes so run() exits cleanly
+                daemon._stop_event.set()
+                daemon._remote_wake_event.set()
 
         with (
             patch.object(
@@ -1757,7 +1759,7 @@ class SkillDrivenQATest(unittest.TestCase):
             port = daemon._http_server._server.server_address[1]
             while time.monotonic() < deadline:
                 if daemon.engine.stats.root_etag_checks >= 2:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/stats", timeout=2) as resp:
+                    with urlopen_local(f"http://127.0.0.1:{port}/stats", timeout=2) as resp:
                         stats_payload.update(json.loads(resp.read().decode("utf-8")))
                     daemon.stop()
                     return
@@ -1873,7 +1875,7 @@ class SkillDrivenQATest(unittest.TestCase):
             port = daemon._http_server._server.server_address[1]
             while time.monotonic() < deadline:
                 if daemon.engine.stats.root_etag_checks >= 2:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/stats", timeout=2) as resp:
+                    with urlopen_local(f"http://127.0.0.1:{port}/stats", timeout=2) as resp:
                         stats_payload.update(json.loads(resp.read().decode("utf-8")))
                     daemon.stop()
                     return
