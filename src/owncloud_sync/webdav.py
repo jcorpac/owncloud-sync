@@ -1,16 +1,18 @@
 from __future__ import annotations
 
+import base64
 import email.utils
 import hashlib
 import logging
 import os
 import re
 import time
+import uuid
 import xml.etree.ElementTree as ET
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 import requests
 from requests.auth import HTTPBasicAuth
@@ -113,6 +115,13 @@ class ServerCapabilities:
     version_string: str = ""
     websocket_push_url: str | None = None
     sse_push_url: str | None = None
+    tus_supported: bool = False
+    tus_extensions: tuple[str, ...] = ()
+    tus_max_size: int | None = None
+    tus_max_chunk_size: int | None = None
+    dav_chunking_v2: bool = False
+    dav_uploads_url: str | None = None
+    discovery_succeeded: bool = True
 
 
 class OwnCloudWebDAVClient:
@@ -130,6 +139,7 @@ class OwnCloudWebDAVClient:
         )
         self._base_dav_url: str = config.webdav_root_url()
         self._base_dav_path: str = urlparse(self._base_dav_url).path.rstrip("/")
+        self._capabilities: ServerCapabilities = ServerCapabilities()
 
         # Telemetry counters to verify zero-churn behavior
         self.depth0_requests: int = 0
@@ -138,6 +148,7 @@ class OwnCloudWebDAVClient:
         self.get_requests: int = 0
         self.delete_requests: int = 0
         self.mkcol_requests: int = 0
+        self.chunked_uploads: int = 0
 
     def close(self) -> None:
         """Closes the underlying HTTP session and releases pooled connections."""
@@ -150,10 +161,86 @@ class OwnCloudWebDAVClient:
         encoded = "/".join(quote(part, safe="") for part in norm.lstrip("/").split("/"))
         return f"{self._base_dav_url}/{encoded}"
 
+    @staticmethod
+    def _header_str(headers: object, key: str) -> str:
+        if not hasattr(headers, "get"):
+            return ""
+        val = headers.get(key)
+        return val.strip() if isinstance(val, str) else ""
+
+    @staticmethod
+    def _sanitize_url_for_log(url: str) -> str:
+        """Strips embedded userinfo and query parameters from a URL before logging."""
+        try:
+            parsed = urlparse(url)
+            if not parsed.scheme or not parsed.hostname:
+                return "<url>"
+            host = parsed.hostname
+            if ":" in host:
+                host = f"[{host}]"
+            port = parsed.port
+            if port is not None:
+                return f"{parsed.scheme}://{host}:{port}{parsed.path}"
+            return f"{parsed.scheme}://{host}{parsed.path}"
+        except Exception:
+            return "<url>"
+
+    @staticmethod
+    def _origin_key(parsed_url) -> tuple[str, str, int | None]:
+        """Returns normalized (scheme, hostname, effective_port) for same-origin checks."""
+        scheme = (parsed_url.scheme or "").lower()
+        hostname = (parsed_url.hostname or "").lower()
+        port = parsed_url.port
+        if port is None:
+            if scheme == "https":
+                port = 443
+            elif scheme == "http":
+                port = 80
+        return (scheme, hostname, port)
+
+    @staticmethod
+    def _is_truthy_capability(val: object) -> bool:
+        """Interprets OCS capability flags while rejecting string '0'/'false' and non-positive numbers."""
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return val > 0
+        if isinstance(val, str):
+            norm = val.strip().lower()
+            if norm in {"", "0", "false", "no", "off", "none", "null"}:
+                return False
+            try:
+                return float(norm) > 0
+            except ValueError:
+                return True
+        return False
+
+    @classmethod
+    def _parse_tus_headers(cls, headers: object, caps: ServerCapabilities) -> None:
+        tus_ver = cls._header_str(headers, "Tus-Resumable")
+        if tus_ver:
+            caps.tus_supported = True
+        if not caps.tus_supported:
+            return
+        ext_raw = cls._header_str(headers, "Tus-Extension")
+        if ext_raw:
+            exts = tuple(e.strip().lower() for e in ext_raw.split(",") if e.strip())
+            if exts:
+                caps.tus_extensions = exts
+        max_size_raw = cls._header_str(headers, "Tus-Max-Size")
+        if max_size_raw:
+            try:
+                parsed_max = int(max_size_raw)
+                if parsed_max > 0:
+                    caps.tus_max_size = parsed_max
+            except ValueError:
+                pass
+
     def discover_endpoints(self) -> ServerCapabilities:
-        """Auto-detects WebDAV root path (dav/files/<user> vs webdav) and server push capabilities."""
+        """Auto-detects WebDAV root path, chunked upload support (TUS / DAV v2), and push capabilities."""
         caps = ServerCapabilities()
         base_server = self.config.server_base_url()
+        webdav_probe_ok = False
 
         # 1. Verify WebDAV root or fallback to oCIS LibreGraph / legacy /remote.php/webdav
         try:
@@ -164,68 +251,158 @@ class OwnCloudWebDAVClient:
                 data=PROPFIND_BODY,
                 timeout=self.config.request_timeout_sec,
             )
-            if resp.status_code == 404:
-                if not self._try_discover_ocis_space_url(base_server):
-                    if not self.config._is_direct_dav_url(self.config.owncloud_url):
-                        fallback = f"{base_server}/remote.php/webdav"
-                        sub = self.config.normalize_rel_path(self.config.remote_subpath)
-                        if sub != "/":
-                            encoded_sub = "/".join(quote(part, safe="") for part in sub.lstrip("/").split("/"))
-                            fallback = f"{fallback}/{encoded_sub}"
-                        test_resp = self.session.request(
-                            "PROPFIND",
-                            fallback + "/",
-                            headers={"Depth": "0", "Content-Type": "application/xml; charset=utf-8"},
-                            data=PROPFIND_BODY,
-                            timeout=self.config.request_timeout_sec,
+            if resp.status_code in (200, 207):
+                webdav_probe_ok = True
+                self._parse_tus_headers(getattr(resp, "headers", None), caps)
+            elif resp.status_code == 404:
+                if self._try_discover_ocis_space_url(base_server):
+                    webdav_probe_ok = True
+                elif not self.config._is_direct_dav_url(self.config.owncloud_url):
+                    fallback = f"{base_server}/remote.php/webdav"
+                    sub = self.config.normalize_rel_path(self.config.remote_subpath)
+                    if sub != "/":
+                        encoded_sub = "/".join(quote(part, safe="") for part in sub.lstrip("/").split("/"))
+                        fallback = f"{fallback}/{encoded_sub}"
+                    test_resp = self.session.request(
+                        "PROPFIND",
+                        fallback + "/",
+                        headers={"Depth": "0", "Content-Type": "application/xml; charset=utf-8"},
+                        data=PROPFIND_BODY,
+                        timeout=self.config.request_timeout_sec,
+                    )
+                    if test_resp.status_code in (200, 207):
+                        logger.info(
+                            "Using legacy ownCloud WebDAV root: %s",
+                            self._sanitize_url_for_log(fallback),
                         )
-                        if test_resp.status_code in (200, 207):
-                            logger.info("Using legacy ownCloud WebDAV root: %s", fallback)
-                            self._base_dav_url = fallback
-                            self._base_dav_path = urlparse(self._base_dav_url).path.rstrip("/")
+                        self._base_dav_url = fallback
+                        self._base_dav_path = urlparse(self._base_dav_url).path.rstrip("/")
+                        webdav_probe_ok = True
+                        self._parse_tus_headers(getattr(test_resp, "headers", None), caps)
+                    else:
+                        logger.warning(
+                            "Fallback WebDAV endpoint probe returned HTTP %s (discovery incomplete).",
+                            test_resp.status_code,
+                        )
+                else:
+                    logger.warning(
+                        "Direct WebDAV endpoint probe returned HTTP 404 and oCIS space recovery failed (discovery incomplete)."
+                    )
+            else:
+                logger.warning(
+                    "Initial WebDAV endpoint probe returned HTTP %s (discovery incomplete).",
+                    resp.status_code,
+                )
         except requests.RequestException as exc:
-            logger.warning("Initial WebDAV endpoint probe warning: %s", exc)
+            webdav_probe_ok = False
+            logger.warning("Initial WebDAV endpoint probe failed (server may be offline): %s", type(exc).__name__)
 
-        # 2. Probe OCS capabilities for server-push endpoints (notify_push WebSocket / oCIS SSE)
+        caps.discovery_succeeded = webdav_probe_ok
+
+        # 1b. Probe OPTIONS on WebDAV root for TUS resumable upload headers (oCIS / ownCloud)
+        # Always run OPTIONS when extensions or max size were not already advertised on PROPFIND.
+        if webdav_probe_ok and (
+            not caps.tus_supported or not caps.tus_extensions or caps.tus_max_size is None
+        ):
+            try:
+                opt_resp = self.session.request(
+                    "OPTIONS",
+                    self._url_for("/"),
+                    timeout=min(15.0, self.config.request_timeout_sec),
+                )
+                opt_status = getattr(opt_resp, "status_code", 500)
+                if isinstance(opt_status, int) and 200 <= opt_status < 300:
+                    self._parse_tus_headers(getattr(opt_resp, "headers", None), caps)
+            except Exception as exc:
+                logger.debug("WebDAV OPTIONS probe skipped: %s", type(exc).__name__)
+
+        # 2. Probe OCS capabilities for server-push & chunked upload endpoints
+        if webdav_probe_ok:
+            for ocs_ver in ("v2.php", "v1.php"):
+                ocs_url = f"{base_server}/ocs/{ocs_ver}/cloud/capabilities?format=json"
+                try:
+                    resp = self.session.get(
+                        ocs_url,
+                        headers={"OCS-APIRequest": "true", "Accept": "application/json"},
+                        timeout=min(15.0, self.config.request_timeout_sec),
+                    )
+                    if resp.status_code != 200:
+                        continue
+                    payload = resp.json()
+                    if not isinstance(payload, dict):
+                        continue
+                    ocs_obj = payload.get("ocs")
+                    ocs_data = ocs_obj.get("data") if isinstance(ocs_obj, dict) else None
+                    if not isinstance(ocs_data, dict):
+                        continue
+                    version_info = ocs_data.get("version")
+                    if isinstance(version_info, dict):
+                        caps.version_string = str(version_info.get("string", ""))
+                    capability_map = ocs_data.get("capabilities")
+                    if not isinstance(capability_map, dict):
+                        capability_map = {}
+
+                    core_info = capability_map.get("core")
+                    if isinstance(core_info, dict):
+                        status_info = core_info.get("status")
+                        if isinstance(status_info, dict) and status_info.get("productname"):
+                            caps.server_product = str(status_info["productname"])
+
+                    notify_push = capability_map.get("notify_push")
+                    if isinstance(notify_push, dict):
+                        endpoints = notify_push.get("endpoints")
+                        ws_url = endpoints.get("websocket") if isinstance(endpoints, dict) else None
+                        if isinstance(ws_url, str) and ws_url.strip():
+                            caps.websocket_push_url = ws_url.strip()
+                            logger.info(
+                                "Discovered server push WebSocket endpoint: %s",
+                                self._sanitize_url_for_log(caps.websocket_push_url),
+                            )
+
+                    dav_caps = capability_map.get("dav")
+                    if isinstance(dav_caps, dict) and self._is_truthy_capability(dav_caps.get("chunking")):
+                        caps.dav_chunking_v2 = True
+                        encoded_user = quote(self.config.username, safe="")
+                        caps.dav_uploads_url = f"{base_server}/remote.php/dav/uploads/{encoded_user}"
+                        logger.info("Discovered DAV chunking v2 support (%s)", dav_caps.get("chunking"))
+
+                    files_caps = capability_map.get("files")
+                    if isinstance(files_caps, dict):
+                        tus_info = files_caps.get("tus_support")
+                        if isinstance(tus_info, dict) and tus_info.get("version"):
+                            caps.tus_supported = True
+                            ext_str = str(tus_info.get("extension", "") or "")
+                            if ext_str and not caps.tus_extensions:
+                                caps.tus_extensions = tuple(
+                                    e.strip().lower() for e in ext_str.split(",") if e.strip()
+                                )
+                            raw_max_chunk = tus_info.get("max_chunk_size")
+                            if not isinstance(raw_max_chunk, bool) and isinstance(raw_max_chunk, (int, str)):
+                                try:
+                                    parsed_chunk = int(raw_max_chunk)
+                                    if parsed_chunk > 0:
+                                        caps.tus_max_chunk_size = parsed_chunk
+                                except ValueError:
+                                    pass
+                            logger.info("Discovered oCIS/ownCloud TUS resumable upload support")
+                    break
+                except Exception as exc:
+                    logger.debug(
+                        "Capabilities probe on %s skipped: %s",
+                        self._sanitize_url_for_log(ocs_url),
+                        type(exc).__name__,
+                    )
+
         if self.config.push_endpoint_override:
             override = self.config.push_endpoint_override
             if override.startswith(("ws://", "wss://")):
                 caps.websocket_push_url = override
+                caps.sse_push_url = None
             else:
                 caps.sse_push_url = override
-            return caps
+                caps.websocket_push_url = None
 
-        for ocs_ver in ("v2.php", "v1.php"):
-            ocs_url = f"{base_server}/ocs/{ocs_ver}/cloud/capabilities?format=json"
-            try:
-                resp = self.session.get(
-                    ocs_url,
-                    headers={"OCS-APIRequest": "true", "Accept": "application/json"},
-                    timeout=15,
-                )
-                if resp.status_code != 200:
-                    continue
-                payload = resp.json()
-                ocs_data = payload.get("ocs", {}).get("data", {})
-                version_info = ocs_data.get("version", {})
-                caps.version_string = str(version_info.get("string", ""))
-                capability_map = ocs_data.get("capabilities", {})
-
-                core_info = capability_map.get("core", {})
-                if isinstance(core_info, dict) and core_info.get("status", {}).get("productname"):
-                    caps.server_product = str(core_info["status"]["productname"])
-
-                notify_push = capability_map.get("notify_push", {})
-                if isinstance(notify_push, dict):
-                    endpoints = notify_push.get("endpoints", {})
-                    ws_url = endpoints.get("websocket")
-                    if ws_url:
-                        caps.websocket_push_url = str(ws_url)
-                        logger.info("Discovered server push WebSocket endpoint: %s", ws_url)
-                break
-            except Exception as exc:
-                logger.debug("Capabilities probe on %s skipped: %s", ocs_url, exc)
-
+        self._capabilities = caps
         return caps
 
     def _try_discover_ocis_space_url(self, base_server: str) -> bool:
@@ -267,7 +444,7 @@ class OwnCloudWebDAVClient:
                         chosen_webdav_url = webdav_url.rstrip("/")
                         logger.warning(
                             "Recovered full oCIS Space WebDAV URL (Docker .env '$' expansion had stripped part of Space ID): %s",
-                            chosen_webdav_url,
+                            self._sanitize_url_for_log(chosen_webdav_url),
                         )
                         break
                     # Also match if provider UUID prefix and trailing UUID groups match
@@ -282,7 +459,7 @@ class OwnCloudWebDAVClient:
                             chosen_webdav_url = webdav_url.rstrip("/")
                             logger.warning(
                                 "Recovered full oCIS Space WebDAV URL via prefix/suffix match: %s",
-                                chosen_webdav_url,
+                                self._sanitize_url_for_log(chosen_webdav_url),
                             )
                             break
 
@@ -304,10 +481,10 @@ class OwnCloudWebDAVClient:
 
             self._base_dav_url = chosen_webdav_url
             self._base_dav_path = urlparse(self._base_dav_url).path.rstrip("/")
-            logger.info("Using oCIS Space WebDAV root: %s", self._base_dav_url)
+            logger.info("Using oCIS Space WebDAV root: %s", self._sanitize_url_for_log(self._base_dav_url))
             return True
         except Exception as exc:
-            logger.debug("oCIS LibreGraph drive discovery skipped: %s", exc)
+            logger.debug("oCIS LibreGraph drive discovery skipped: %s", type(exc).__name__)
             return False
 
     def propfind_depth0(self, rel_path: str = "/") -> RemoteItem | None:
@@ -480,21 +657,62 @@ class OwnCloudWebDAVClient:
         if_match: str | None = None,
         if_none_match: str | None = None,
     ) -> str:
-        """Uploads a local file to ownCloud with X-OC-MTime and optional conditional ETag headers."""
-        self.put_requests += 1
+        """
+        Uploads a local file to ownCloud with X-OC-MTime and optional conditional ETag headers.
+        Automatically uses oCIS TUS or ownCloud/Nextcloud DAV chunking v2 when the file exceeds
+        the configured chunk size and the server advertises support, falling back to streaming PUT.
+        """
         stat = local_source.stat()
+        file_size = stat.st_size
         mtime_int = int(stat.st_mtime)
+        formatted_if_match = self._format_etag_header(if_match) if if_match else None
+        formatted_if_none_match = (
+            self._format_etag_header(if_none_match)
+            if (not formatted_if_match and if_none_match)
+            else None
+        )
+
+        chunk_size = self.config.upload_chunk_size_bytes
+        if chunk_size > 0 and file_size > chunk_size:
+            if self._capabilities.tus_supported and (
+                self._capabilities.tus_max_size is None
+                or file_size <= self._capabilities.tus_max_size
+            ):
+                eff_chunk = chunk_size
+                if (
+                    self._capabilities.tus_max_chunk_size is not None
+                    and self._capabilities.tus_max_chunk_size > 0
+                ):
+                    eff_chunk = min(eff_chunk, self._capabilities.tus_max_chunk_size)
+                return self._upload_file_tus(
+                    rel_path,
+                    local_source,
+                    file_size=file_size,
+                    mtime_int=mtime_int,
+                    chunk_size=eff_chunk,
+                    if_match=formatted_if_match,
+                    if_none_match=formatted_if_none_match,
+                )
+            if self._capabilities.dav_chunking_v2 and self._capabilities.dav_uploads_url:
+                return self._upload_file_dav_v2(
+                    rel_path,
+                    local_source,
+                    file_size=file_size,
+                    mtime_int=mtime_int,
+                    chunk_size=chunk_size,
+                    if_match=formatted_if_match,
+                    if_none_match=formatted_if_none_match,
+                )
+
+        self.put_requests += 1
         headers = {
             "X-OC-MTime": str(mtime_int),
             "Content-Type": "application/octet-stream",
         }
-        formatted_if_match = self._format_etag_header(if_match) if if_match else None
         if formatted_if_match:
             headers["If-Match"] = formatted_if_match
-        elif if_none_match:
-            formatted_if_none_match = self._format_etag_header(if_none_match)
-            if formatted_if_none_match:
-                headers["If-None-Match"] = formatted_if_none_match
+        elif formatted_if_none_match:
+            headers["If-None-Match"] = formatted_if_none_match
         with open(local_source, "rb") as f:
             resp = self.session.put(
                 self._url_for(rel_path),
@@ -512,6 +730,242 @@ class OwnCloudWebDAVClient:
             etag = item.etag if item else str(int(time.time()))
         return etag
 
+    def _upload_file_tus(
+        self,
+        rel_path: str,
+        local_source: Path,
+        *,
+        file_size: int,
+        mtime_int: int,
+        chunk_size: int,
+        if_match: str | None = None,
+        if_none_match: str | None = None,
+    ) -> str:
+        """Uploads a large file via oCIS/ownCloud TUS 1.0.0 resumable upload protocol."""
+        norm = SyncConfig.normalize_rel_path(rel_path)
+        idx = norm.rfind("/")
+        parent_rel = "/" if idx <= 0 else norm[:idx]
+        filename = norm[idx + 1 :]
+        create_url = self._url_for(parent_rel).rstrip("/") + "/"
+
+        filename_b64 = base64.b64encode(filename.encode("utf-8")).decode("ascii")
+        mtime_b64 = base64.b64encode(str(mtime_int).encode("ascii")).decode("ascii")
+        create_headers = {
+            "Tus-Resumable": "1.0.0",
+            "Upload-Length": str(file_size),
+            "Upload-Metadata": f"filename {filename_b64},mtime {mtime_b64}",
+        }
+        if if_match:
+            create_headers["If-Match"] = if_match
+        elif if_none_match:
+            create_headers["If-None-Match"] = if_none_match
+
+        create_resp = self.session.request(
+            "POST",
+            create_url,
+            headers=create_headers,
+            timeout=self.config.request_timeout_sec,
+        )
+        create_resp.raise_for_status()
+        if create_resp.status_code not in (200, 201, 204):
+            raise WebDAVProtocolError(
+                f"Expected HTTP 201 for TUS creation of {norm}, got HTTP {create_resp.status_code}."
+            )
+        raw_location = self._header_str(getattr(create_resp, "headers", None), "Location")
+        if not raw_location:
+            raise WebDAVProtocolError(f"TUS upload creation for {norm} returned no Location header.")
+
+        upload_url = urljoin(create_url, raw_location)
+        base_parsed = urlparse(self._base_dav_url)
+        loc_parsed = urlparse(upload_url)
+        if loc_parsed.username is not None or loc_parsed.password is not None:
+            raise WebDAVProtocolError(
+                f"TUS upload Location for {norm} pointed to a different origin (embedded credentials); refusing to send credentials."
+            )
+        try:
+            loc_origin = self._origin_key(loc_parsed)
+            base_origin = self._origin_key(base_parsed)
+        except ValueError as exc:
+            raise WebDAVProtocolError(
+                f"TUS upload Location for {norm} pointed to a different origin (invalid port); refusing to send credentials."
+            ) from exc
+        if loc_origin != base_origin:
+            raise WebDAVProtocolError(
+                f"TUS upload Location for {norm} pointed to a different origin; refusing to send credentials."
+            )
+
+        offset = 0
+        final_etag = ""
+        try:
+            with open(local_source, "rb") as f:
+                while offset < file_size:
+                    to_read = min(chunk_size, file_size - offset)
+                    chunk = f.read(to_read)
+                    if not chunk:
+                        raise WebDAVProtocolError(
+                            f"Local file {norm} shrank during TUS upload (sent {offset}/{file_size} bytes)."
+                        )
+                    patch_headers = {
+                        "Tus-Resumable": "1.0.0",
+                        "Upload-Offset": str(offset),
+                        "Content-Type": "application/offset+octet-stream",
+                        "Content-Length": str(len(chunk)),
+                    }
+                    is_final_chunk = offset + len(chunk) == file_size
+                    if is_final_chunk:
+                        if if_match:
+                            patch_headers["If-Match"] = if_match
+                        elif if_none_match:
+                            patch_headers["If-None-Match"] = if_none_match
+                    patch_resp = self.session.request(
+                        "PATCH",
+                        upload_url,
+                        data=chunk,
+                        headers=patch_headers,
+                        timeout=self.config.request_timeout_sec,
+                    )
+                    patch_resp.raise_for_status()
+                    if patch_resp.status_code not in (200, 204):
+                        raise WebDAVProtocolError(
+                            f"Expected HTTP 204 for TUS PATCH on {norm}, got HTTP {patch_resp.status_code}."
+                        )
+                    expected_next = offset + len(chunk)
+                    server_offset_raw = self._header_str(
+                        getattr(patch_resp, "headers", None), "Upload-Offset"
+                    )
+                    if server_offset_raw:
+                        try:
+                            server_offset = int(server_offset_raw)
+                        except ValueError as exc:
+                            raise WebDAVProtocolError(
+                                f"Invalid TUS Upload-Offset header {server_offset_raw!r} for {norm}."
+                            ) from exc
+                        if server_offset != expected_next:
+                            raise WebDAVProtocolError(
+                                f"TUS Upload-Offset mismatch for {norm}: expected {expected_next}, got {server_offset}."
+                            )
+                    offset = expected_next
+                    if is_final_chunk:
+                        final_etag = (
+                            self._clean_etag(self._header_str(getattr(patch_resp, "headers", None), "ETag"))
+                            or self._clean_etag(self._header_str(getattr(patch_resp, "headers", None), "OC-ETag"))
+                        )
+        except Exception:
+            try:
+                self.session.request(
+                    "DELETE",
+                    upload_url,
+                    headers={"Tus-Resumable": "1.0.0"},
+                    timeout=min(15.0, self.config.request_timeout_sec),
+                )
+            except Exception:
+                pass
+            raise
+
+        self.chunked_uploads += 1
+        if not final_etag:
+            item = self.propfind_depth0(norm)
+            final_etag = item.etag if item else str(int(time.time()))
+        return final_etag
+
+    def _upload_file_dav_v2(
+        self,
+        rel_path: str,
+        local_source: Path,
+        *,
+        file_size: int,
+        mtime_int: int,
+        chunk_size: int,
+        if_match: str | None = None,
+        if_none_match: str | None = None,
+    ) -> str:
+        """Uploads a large file via ownCloud/Nextcloud DAV chunking v2 (/remote.php/dav/uploads/<user>/<id>)."""
+        norm = SyncConfig.normalize_rel_path(rel_path)
+        assert self._capabilities.dav_uploads_url is not None
+        transfer_id = f"ocsync-{uuid.uuid4().hex}"
+        upload_dir_url = f"{self._capabilities.dav_uploads_url.rstrip('/')}/{transfer_id}"
+        dest_url = self._url_for(norm)
+
+        mkcol_resp = self.session.request(
+            "MKCOL",
+            upload_dir_url,
+            headers={"Destination": dest_url},
+            timeout=self.config.request_timeout_sec,
+        )
+        mkcol_resp.raise_for_status()
+        if mkcol_resp.status_code not in (200, 201, 204):
+            raise WebDAVProtocolError(
+                f"Expected HTTP 201 for DAV chunking v2 MKCOL on {norm}, got HTTP {mkcol_resp.status_code}."
+            )
+
+        try:
+            bytes_sent = 0
+            chunk_idx = 1
+            with open(local_source, "rb") as f:
+                while bytes_sent < file_size:
+                    to_read = min(chunk_size, file_size - bytes_sent)
+                    chunk = f.read(to_read)
+                    if not chunk:
+                        raise WebDAVProtocolError(
+                            f"Local file {norm} shrank during DAV chunked upload (sent {bytes_sent}/{file_size} bytes)."
+                        )
+                    chunk_url = f"{upload_dir_url}/{chunk_idx:010d}"
+                    self.put_requests += 1
+                    put_resp = self.session.put(
+                        chunk_url,
+                        data=chunk,
+                        headers={
+                            "Content-Type": "application/octet-stream",
+                            "OC-Total-Length": str(file_size),
+                        },
+                        timeout=self.config.request_timeout_sec,
+                    )
+                    put_resp.raise_for_status()
+                    bytes_sent += len(chunk)
+                    chunk_idx += 1
+
+            move_headers = {
+                "Destination": dest_url,
+                "Overwrite": "F" if if_none_match == "*" else "T",
+                "OC-Total-Length": str(file_size),
+                "X-OC-MTime": str(mtime_int),
+            }
+            if if_match:
+                move_headers["If-Match"] = if_match
+            elif if_none_match:
+                move_headers["If-None-Match"] = if_none_match
+
+            move_resp = self.session.request(
+                "MOVE",
+                f"{upload_dir_url}/.file",
+                headers=move_headers,
+                timeout=self.config.request_timeout_sec,
+            )
+            move_resp.raise_for_status()
+            if move_resp.status_code not in (200, 201, 204):
+                raise WebDAVProtocolError(
+                    f"Expected HTTP 201/204 for DAV chunking v2 MOVE on {norm}, got HTTP {move_resp.status_code}."
+                )
+            etag = (
+                self._clean_etag(self._header_str(getattr(move_resp, "headers", None), "ETag"))
+                or self._clean_etag(self._header_str(getattr(move_resp, "headers", None), "OC-ETag"))
+            )
+        except Exception:
+            try:
+                self.session.delete(
+                    upload_dir_url,
+                    timeout=min(15.0, self.config.request_timeout_sec),
+                )
+            except Exception:
+                pass
+            raise
+
+        self.chunked_uploads += 1
+        if not etag:
+            item = self.propfind_depth0(norm)
+            etag = item.etag if item else str(int(time.time()))
+        return etag
+
     def mkcol(self, rel_path: str) -> str:
         """Creates a remote directory (MKCOL) and returns its ETag."""
         self.mkcol_requests += 1
@@ -520,10 +974,18 @@ class OwnCloudWebDAVClient:
             self._url_for(rel_path),
             timeout=self.config.request_timeout_sec,
         )
-        # 405 Method Not Allowed in WebDAV MKCOL means the collection already exists
+        # 405 Method Not Allowed in WebDAV MKCOL means a resource already exists at this path
         if resp.status_code not in (200, 201, 204, 405):
             resp.raise_for_status()
         item = self.propfind_depth0(rel_path)
+        if item is not None and not item.is_dir:
+            conflict_resp = requests.Response()
+            conflict_resp.status_code = 409
+            conflict_resp.reason = "Conflict"
+            raise requests.HTTPError(
+                f"409 Client Error: Remote path {rel_path} already exists as a file, not a directory",
+                response=conflict_resp,
+            )
         return item.etag if item else ""
 
     def delete(self, rel_path: str, *, if_match: str | None = None) -> None:

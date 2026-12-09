@@ -18,7 +18,7 @@ from .engine import SyncEngine
 from .push_listener import ServerPushListener, WebhookAndHealthServer
 from .state import StateDB
 from .watcher import LocalSyncWatcher
-from .webdav import OwnCloudWebDAVClient
+from .webdav import OwnCloudWebDAVClient, ServerCapabilities
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +85,11 @@ class SyncDaemon:
         self._http_server: WebhookAndHealthServer | None = None
         self._remote_connected: bool = True
         self._initial_local_reconcile_done: bool = False
+        self._capabilities: ServerCapabilities = ServerCapabilities()
+        self._discovery_completed: bool = False
+        self._remote_consecutive_failures: int = 0
+        self._remote_max_backoff_sec: float = max(300.0, config.root_check_interval_sec)
+        self._next_remote_wait_sec: float = config.root_check_interval_sec
         self._running_thread: threading.Thread | None = None
         self._cleanup_lock = threading.RLock()
         self._cleaned_up: bool = False
@@ -181,6 +186,44 @@ class SyncDaemon:
             return f"TLS/SSL handshake failed connecting to '{host}': {self._sanitize_error_text(msg)}"
         return f"Network error connecting to '{host}': {self._sanitize_error_text(msg)}"
 
+    def _record_remote_failure_backoff(self, exc: requests.RequestException) -> float:
+        """Advances coordinator exponential backoff (honoring HTTP Retry-After) and returns the next wait."""
+        self._remote_consecutive_failures += 1
+        base = self.config.root_check_interval_sec
+        try:
+            exp_delay = min(
+                base * (2 ** min(self._remote_consecutive_failures - 1, 1023)),
+                self._remote_max_backoff_sec,
+            )
+        except OverflowError:
+            exp_delay = self._remote_max_backoff_sec
+        retry_after = LocalSyncWatcher._parse_retry_after(exc)
+        if retry_after is not None:
+            delay = min(max(exp_delay, retry_after), self._remote_max_backoff_sec)
+        else:
+            delay = exp_delay
+        self._next_remote_wait_sec = delay
+        return delay
+
+    def _reset_remote_backoff(self) -> None:
+        self._remote_consecutive_failures = 0
+        self._next_remote_wait_sec = self.config.root_check_interval_sec
+
+    def _start_or_restart_push_listener(self, caps: ServerCapabilities) -> None:
+        if not self.config.allows_remote_to_local or self._stop_event.is_set():
+            return
+        if self._push_listener is not None:
+            try:
+                self._push_listener.stop()
+            except Exception as exc:
+                logger.warning("Error stopping previous server push listener: %s", exc)
+        self._push_listener = ServerPushListener(
+            self.config,
+            caps,
+            on_push_event=lambda _: self.trigger_remote_check("server_push"),
+        )
+        self._push_listener.start()
+
     def run(self) -> None:
         # Publish _running_thread BEFORE checking _stop_event (paired with stop()'s
         # _stop_event.set() before reading _running_thread) to prevent a startup TOCTOU race.
@@ -206,27 +249,48 @@ class SyncDaemon:
             if self._stop_event.is_set():
                 return
 
-            caps = self.client.discover_endpoints()
-            logger.info(
-                "Connected to %s %s",
-                caps.server_product,
-                caps.version_string or "(version hidden)",
-            )
+            try:
+                caps = self.client.discover_endpoints()
+            except requests.RequestException as exc:
+                caps = ServerCapabilities(discovery_succeeded=False)
+                self._remote_connected = False
+                self.watcher.notify_remote_disconnected()
+                self._record_remote_failure_backoff(exc)
+                logger.warning(
+                    "Initial endpoint discovery deferred due to remote error (will retry on reconnect): %s",
+                    self._format_network_error(exc),
+                )
+            self._capabilities = caps
+            self._discovery_completed = caps.discovery_succeeded
+            if caps.discovery_succeeded:
+                logger.info(
+                    "Connected to %s %s",
+                    caps.server_product,
+                    caps.version_string or "(version hidden)",
+                )
+            else:
+                self._remote_connected = False
+                self.watcher.notify_remote_disconnected()
+                if self._remote_consecutive_failures == 0:
+                    self._remote_consecutive_failures = 1
 
             # Initial reconciliation:
             # 1. Pull remote state via ETag tree diff
             # 2. Push any local files added/modified while offline (when allowed by sync_direction)
-            if not self._stop_event.is_set():
+            if not self._stop_event.is_set() and self._discovery_completed:
                 try:
                     self.engine.sync_from_remote()
                     if self.config.allows_local_to_remote and not self._stop_event.is_set():
                         self.engine.reconcile_local_untracked()
                     self._initial_local_reconcile_done = True
+                    self._reset_remote_backoff()
                 except requests.RequestException as exc:
                     self._remote_connected = False
                     self.watcher.notify_remote_disconnected()
+                    delay = self._record_remote_failure_backoff(exc)
                     logger.warning(
-                        "Initial sync deferred due to remote error (will retry in loop): %s",
+                        "Initial sync deferred due to remote error (next attempt in %.1fs): %s",
+                        delay,
                         self._format_network_error(exc),
                     )
                 except Exception as exc:
@@ -244,46 +308,71 @@ class SyncDaemon:
 
                 # Start remote server push listener when remote -> local sync is enabled
                 if self.config.allows_remote_to_local:
-                    self._push_listener = ServerPushListener(
-                        self.config,
-                        caps,
-                        on_push_event=lambda _: self.trigger_remote_check("server_push"),
-                    )
-                    self._push_listener.start()
+                    if self._discovery_completed or self.config.push_endpoint_override:
+                        self._start_or_restart_push_listener(self._capabilities)
+                    else:
+                        logger.info(
+                            "Deferring remote server push listener startup until endpoint discovery succeeds."
+                        )
                 else:
                     logger.info(
                         "Remote server push listener disabled (sync_direction=%s).",
                         self.config.sync_direction,
                     )
 
-            # Main coordinator loop: sleeps until woken by a push/webhook event or root_check_interval_sec.
+            # Main coordinator loop: sleeps until woken by a push/webhook event or root_check_interval_sec
+            # (with exponential backoff and Retry-After handling during outages).
             # Each check sends ONLY ONE Depth:0 PROPFIND on '/' unless the root ETag changed!
             while not self._stop_event.is_set():
-                self._remote_wake_event.wait(timeout=self.config.root_check_interval_sec)
+                self._remote_wake_event.wait(timeout=self._next_remote_wait_sec)
                 self._remote_wake_event.clear()
                 if self._stop_event.is_set():
                     break
                 try:
+                    if not self._discovery_completed and not self._stop_event.is_set():
+                        new_caps = self.client.discover_endpoints()
+                        if not new_caps.discovery_succeeded:
+                            raise requests.ConnectionError(
+                                "Remote server still unreachable during endpoint discovery."
+                            )
+                        self._capabilities = new_caps
+                        self._discovery_completed = True
+                        logger.info(
+                            "Endpoint discovery succeeded after reconnect: %s %s",
+                            new_caps.server_product,
+                            new_caps.version_string or "(version hidden)",
+                        )
+                        if (
+                            self.config.allows_remote_to_local
+                            and self.config.enable_server_push
+                            and (new_caps.websocket_push_url or new_caps.sse_push_url)
+                        ):
+                            self._start_or_restart_push_listener(new_caps)
+
                     self.engine.sync_from_remote()
                     if not self._initial_local_reconcile_done and not self._stop_event.is_set():
                         if self.config.allows_local_to_remote:
                             self.engine.reconcile_local_untracked()
                         self._initial_local_reconcile_done = True
+                    self._reset_remote_backoff()
                     if not self._remote_connected:
                         self._remote_connected = True
                         self.watcher.notify_remote_reconnected()
                         logger.info("Reconnected successfully to ownCloud server.")
                 except requests.RequestException as exc:
+                    delay = self._record_remote_failure_backoff(exc)
                     if self._remote_connected:
                         self._remote_connected = False
                         self.watcher.notify_remote_disconnected()
                         logger.warning(
-                            "Remote connection lost during Root ETag check: %s",
+                            "Remote connection lost during Root ETag check (next attempt in %.1fs): %s",
+                            delay,
                             self._format_network_error(exc),
                         )
                     else:
                         logger.debug(
-                            "Still unable to reach remote server: %s",
+                            "Still unable to reach remote server (next attempt in %.1fs): %s",
+                            delay,
                             self._format_network_error(exc),
                         )
                 except Exception as exc:

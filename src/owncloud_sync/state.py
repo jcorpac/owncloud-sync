@@ -31,8 +31,11 @@ class StateDB:
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
 
+    SCHEMA_VERSION = 1
+
     def _init_schema(self) -> None:
         with self._lock, self._conn:
+            self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute(
@@ -52,6 +55,10 @@ class StateDB:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_sync_state_parent ON sync_state(parent_path);"
             )
+            row = self._conn.execute("PRAGMA user_version;").fetchone()
+            current_version = int(row[0]) if row is not None else 0
+            if current_version < self.SCHEMA_VERSION:
+                self._conn.execute(f"PRAGMA user_version = {self.SCHEMA_VERSION};")
 
     @staticmethod
     def parent_of(rel_path: str) -> str | None:

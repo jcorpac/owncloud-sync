@@ -78,6 +78,10 @@ class SyncConfig:
     max_remote_delete_ratio: float = 0.5
     min_tracked_files_for_delete_guard: int = 20
 
+    # Chunk size (MB) for large-file uploads (oCIS TUS or ownCloud/Nextcloud DAV chunking v2).
+    # Set to 0 to disable chunked uploads and always use single streaming PUT.
+    upload_chunk_size_mb: int = 50
+
     # Enable auto-discovery of server push (notify_push WebSocket / SSE)
     enable_server_push: bool = True
 
@@ -160,6 +164,15 @@ class SyncConfig:
                 f"Invalid SYNC_MIN_FILES_FOR_DELETE_GUARD={self.min_tracked_files_for_delete_guard!r}; "
                 "must be an integer >= 1."
             )
+        if (
+            isinstance(self.upload_chunk_size_mb, bool)
+            or not isinstance(self.upload_chunk_size_mb, int)
+            or self.upload_chunk_size_mb < 0
+        ):
+            raise ValueError(
+                f"Invalid SYNC_UPLOAD_CHUNK_SIZE_MB={self.upload_chunk_size_mb!r}; "
+                "must be an integer >= 0 (0 disables chunked uploads)."
+            )
         self.log_level = (self.log_level or "INFO").strip().upper() or "INFO"
         if self.log_level not in VALID_LOG_LEVELS:
             raise ValueError(
@@ -227,6 +240,10 @@ class SyncConfig:
     @property
     def allows_local_to_remote(self) -> bool:
         return self.sync_direction in {"two_way", "upload_only"}
+
+    @property
+    def upload_chunk_size_bytes(self) -> int:
+        return self.upload_chunk_size_mb * 1024 * 1024
 
     @staticmethod
     def _parse_raw_dotenv(dotenv_path: Path | None = None) -> dict[str, str]:
@@ -376,6 +393,7 @@ class SyncConfig:
             conflict_policy=conflict_policy,
             max_remote_delete_ratio=_parse_float("SYNC_MAX_REMOTE_DELETE_RATIO", "0.5"),
             min_tracked_files_for_delete_guard=_parse_int("SYNC_MIN_FILES_FOR_DELETE_GUARD", "20"),
+            upload_chunk_size_mb=_parse_int("SYNC_UPLOAD_CHUNK_SIZE_MB", "50"),
             enable_server_push=_get("SYNC_ENABLE_SERVER_PUSH", "true").lower() in {"1", "true", "yes"},
             push_endpoint_override=_get("SYNC_PUSH_ENDPOINT_OVERRIDE", "").strip() or None,
             webhook_host=_get("SYNC_WEBHOOK_HOST", "0.0.0.0"),
