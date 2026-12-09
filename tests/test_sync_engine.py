@@ -7,6 +7,8 @@ import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import requests
+
 from owncloud_sync.config import SyncConfig
 from owncloud_sync.engine import SyncEngine
 from owncloud_sync.state import StateDB
@@ -113,6 +115,7 @@ class FakeOwnCloudWebDAVClient(OwnCloudWebDAVClient):
             size=len(node.content),
             mtime=node.mtime,
             checksum=None if node.is_dir else f"SHA1:{hashlib.sha1(node.content).hexdigest()}",
+            size_known=not node.is_dir,
         )
 
     def propfind_depth1(self, rel_path: str = "/") -> tuple[RemoteItem, list[RemoteItem]]:
@@ -126,6 +129,7 @@ class FakeOwnCloudWebDAVClient(OwnCloudWebDAVClient):
             size=len(node.content),
             mtime=node.mtime,
             checksum=None if node.is_dir else f"SHA1:{hashlib.sha1(node.content).hexdigest()}",
+            size_known=not node.is_dir,
         )
         children = [
             RemoteItem(
@@ -135,12 +139,30 @@ class FakeOwnCloudWebDAVClient(OwnCloudWebDAVClient):
                 size=len(c.content),
                 mtime=c.mtime,
                 checksum=None if c.is_dir else f"SHA1:{hashlib.sha1(c.content).hexdigest()}",
+                size_known=not c.is_dir,
             )
             for c in node.children.values()
         ]
         return target, children
 
-    def download_file(self, rel_path: str, local_target: Path, expected_mtime: float = 0.0) -> tuple[str, float, int]:
+    @staticmethod
+    def _raise_412(rel_path: str) -> None:
+        resp = requests.Response()
+        resp.status_code = 412
+        resp.reason = "Precondition Failed"
+        resp.url = f"https://owncloud.example.com/dav{rel_path}"
+        raise requests.HTTPError("412 Client Error: Precondition Failed", response=resp)
+
+    def download_file(
+        self,
+        rel_path: str,
+        local_target: Path,
+        expected_mtime: float = 0.0,
+        *,
+        expected_size: int | None = None,
+        expected_checksum: str | None = None,
+        expected_etag: str | None = None,
+    ) -> tuple[str, float, int]:
         norm = SyncConfig.normalize_rel_path(rel_path)
         self.get_requests += 1
         node = self.nodes[norm]
@@ -151,9 +173,26 @@ class FakeOwnCloudWebDAVClient(OwnCloudWebDAVClient):
         stat = local_target.stat()
         return node.etag, stat.st_mtime, stat.st_size
 
-    def upload_file(self, rel_path: str, local_source: Path) -> str:
+    def upload_file(
+        self,
+        rel_path: str,
+        local_source: Path,
+        *,
+        if_match: str | None = None,
+        if_none_match: str | None = None,
+    ) -> str:
         norm = SyncConfig.normalize_rel_path(rel_path)
         self.put_requests += 1
+        existing = self.nodes.get(norm)
+        if if_match:
+            expected = self._clean_etag(if_match)
+            if existing is None or (expected != "*" and existing.etag != expected):
+                self._raise_412(norm)
+        elif if_none_match:
+            if if_none_match == "*" and existing is not None:
+                self._raise_412(norm)
+            elif existing is not None and existing.etag == self._clean_etag(if_none_match):
+                self._raise_412(norm)
         stat = local_source.stat()
         return self.server_put_file(norm, local_source.read_bytes(), mtime=stat.st_mtime)
 
@@ -163,9 +202,14 @@ class FakeOwnCloudWebDAVClient(OwnCloudWebDAVClient):
         self.server_mkdir(norm)
         return self.nodes[norm].etag
 
-    def delete(self, rel_path: str) -> None:
+    def delete(self, rel_path: str, *, if_match: str | None = None) -> None:
         norm = SyncConfig.normalize_rel_path(rel_path)
         self.delete_requests += 1
+        existing = self.nodes.get(norm)
+        if if_match and existing is not None:
+            expected = self._clean_etag(if_match)
+            if expected != "*" and existing.etag != expected:
+                self._raise_412(norm)
         self.server_delete(norm)
 
 

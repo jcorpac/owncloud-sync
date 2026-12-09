@@ -72,6 +72,12 @@ class SyncConfig:
     # Conflict resolution policy: "keep_both" (default, safe), "remote_wins", or "local_wins"
     conflict_policy: str = "keep_both"
 
+    # Mass-deletion circuit breaker: refuse deleting >= max_remote_delete_ratio of tracked files
+    # in a single sync pass once >= min_tracked_files_for_delete_guard files are tracked.
+    # Set max_remote_delete_ratio to 0.0 to disable.
+    max_remote_delete_ratio: float = 0.5
+    min_tracked_files_for_delete_guard: int = 20
+
     # Enable auto-discovery of server push (notify_push WebSocket / SSE)
     enable_server_push: bool = True
 
@@ -134,6 +140,25 @@ class SyncConfig:
         ):
             raise ValueError(
                 f"Invalid SYNC_WEBHOOK_PORT={self.webhook_port!r}; must be an integer between 0 and 65535."
+            )
+        if (
+            isinstance(self.max_remote_delete_ratio, bool)
+            or not isinstance(self.max_remote_delete_ratio, (int, float))
+            or not math.isfinite(self.max_remote_delete_ratio)
+            or not (0.0 <= self.max_remote_delete_ratio <= 1.0)
+        ):
+            raise ValueError(
+                f"Invalid SYNC_MAX_REMOTE_DELETE_RATIO={self.max_remote_delete_ratio!r}; "
+                "must be between 0.0 (disabled) and 1.0."
+            )
+        if (
+            isinstance(self.min_tracked_files_for_delete_guard, bool)
+            or not isinstance(self.min_tracked_files_for_delete_guard, int)
+            or self.min_tracked_files_for_delete_guard < 1
+        ):
+            raise ValueError(
+                f"Invalid SYNC_MIN_FILES_FOR_DELETE_GUARD={self.min_tracked_files_for_delete_guard!r}; "
+                "must be an integer >= 1."
             )
         self.log_level = (self.log_level or "INFO").strip().upper() or "INFO"
         if self.log_level not in VALID_LOG_LEVELS:
@@ -349,6 +374,8 @@ class SyncConfig:
             local_debounce_sec=_parse_float("SYNC_LOCAL_DEBOUNCE_SEC", "2.0"),
             sync_direction=sync_direction,
             conflict_policy=conflict_policy,
+            max_remote_delete_ratio=_parse_float("SYNC_MAX_REMOTE_DELETE_RATIO", "0.5"),
+            min_tracked_files_for_delete_guard=_parse_int("SYNC_MIN_FILES_FOR_DELETE_GUARD", "20"),
             enable_server_push=_get("SYNC_ENABLE_SERVER_PUSH", "true").lower() in {"1", "true", "yes"},
             push_endpoint_override=_get("SYNC_PUSH_ENDPOINT_OVERRIDE", "").strip() or None,
             webhook_host=_get("SYNC_WEBHOOK_HOST", "0.0.0.0"),

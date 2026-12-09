@@ -146,6 +146,26 @@ class StateDB:
             rows = self._conn.execute("SELECT * FROM sync_state").fetchall()
             return {row["rel_path"]: self._row_to_entry(row) for row in rows}
 
+    def count_files_in_subtree(self, rel_path: str) -> int:
+        """Returns the number of tracked files (is_dir = 0) at or under rel_path."""
+        with self._lock:
+            if rel_path == "/":
+                row = self._conn.execute(
+                    "SELECT COUNT(*) AS c FROM sync_state WHERE is_dir = 0"
+                ).fetchone()
+            else:
+                escaped = (
+                    rel_path.replace("\\", "\\\\")
+                    .replace("%", "\\%")
+                    .replace("_", "\\_")
+                )
+                prefix = escaped + "/%"
+                row = self._conn.execute(
+                    "SELECT COUNT(*) AS c FROM sync_state WHERE is_dir = 0 AND (rel_path = ? OR rel_path LIKE ? ESCAPE '\\')",
+                    (rel_path, prefix),
+                ).fetchone()
+            return int(row["c"]) if row is not None else 0
+
     def count_entries(self) -> tuple[int, int]:
         """Returns (num_dirs, num_files) tracked in state DB."""
         with self._lock:

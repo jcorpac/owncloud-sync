@@ -643,20 +643,20 @@ class WatcherBackoffAndDaemonAdversarialTest(unittest.TestCase):
                 raise err_503
             return orig_d0(rel_path)
 
-        def gated_upload(rel_path: str, local_source: Path) -> str:
+        def gated_upload(rel_path: str, local_source: Path, **kwargs) -> str:
             if server_down:
                 raise err_503
-            return orig_upload(rel_path, local_source)
+            return orig_upload(rel_path, local_source, **kwargs)
 
         def gated_mkcol(rel_path: str) -> str:
             if server_down:
                 raise err_503
             return orig_mkcol(rel_path)
 
-        def gated_delete(rel_path: str) -> None:
+        def gated_delete(rel_path: str, **kwargs) -> None:
             if server_down:
                 raise err_503
-            return orig_delete(rel_path)
+            return orig_delete(rel_path, **kwargs)
 
         fake_observer = MagicMock()
         fake_caps = ServerCapabilities(server_product="oCIS", version_string="5.0")

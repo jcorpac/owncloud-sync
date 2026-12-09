@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import email.utils
+import hashlib
 import logging
 import os
 import re
 import time
 import xml.etree.ElementTree as ET
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
@@ -16,6 +18,62 @@ from requests.auth import HTTPBasicAuth
 from .config import SyncConfig
 
 logger = logging.getLogger(__name__)
+
+
+class WebDAVProtocolError(requests.RequestException):
+    """Raised when the WebDAV server returns malformed, inconsistent, or unsafe protocol responses."""
+
+
+def parse_remote_checksums(checksum_str: str | None) -> dict[str, str]:
+    """Parses ownCloud/oCIS '<oc:checksum>SHA1:hex MD5:hex ADLER32:hex</oc:checksum>' into {algo: hex}."""
+    if not checksum_str:
+        return {}
+    parsed: dict[str, str] = {}
+    for token in checksum_str.strip().split():
+        if ":" not in token:
+            continue
+        algo, digest = token.split(":", 1)
+        algo_clean = algo.strip().lower()
+        digest_clean = digest.strip().lower()
+        if algo_clean and digest_clean:
+            parsed[algo_clean] = digest_clean
+    return parsed
+
+
+def verify_file_checksum(local_file: Path, remote_checksum_str: str | None) -> bool | None:
+    """
+    Compares a local file against ownCloud/oCIS remote checksums (SHA256, SHA1, MD5, ADLER32).
+    Returns True if identical, False if content differs, or None if no supported checksum is available.
+    """
+    checksums = parse_remote_checksums(remote_checksum_str)
+    if not checksums:
+        return None
+
+    for algo in ("sha256", "sha1", "md5"):
+        if algo in checksums:
+            expected = checksums[algo]
+            hasher = hashlib.new(algo)
+            try:
+                with open(local_file, "rb") as f:
+                    while chunk := f.read(1024 * 256):
+                        hasher.update(chunk)
+            except OSError:
+                return None
+            return hasher.hexdigest().lower() == expected
+
+    if "adler32" in checksums:
+        expected = checksums["adler32"].lstrip("0") or "0"
+        adler = 1
+        try:
+            with open(local_file, "rb") as f:
+                while chunk := f.read(1024 * 256):
+                    adler = zlib.adler32(chunk, adler)
+        except OSError:
+            return None
+        actual = f"{adler & 0xFFFFFFFF:08x}".lstrip("0") or "0"
+        return actual.lower() == expected
+
+    return None
 
 PROPFIND_BODY = """<?xml version="1.0" encoding="utf-8" ?>
 <d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
@@ -46,6 +104,7 @@ class RemoteItem:
     size: int = 0
     mtime: float = 0.0
     checksum: str | None = None
+    size_known: bool = False
 
 
 @dataclass
@@ -265,8 +324,17 @@ class OwnCloudWebDAVClient:
         if resp.status_code == 404:
             return None
         resp.raise_for_status()
+        if resp.status_code != 207:
+            raise WebDAVProtocolError(
+                f"Expected HTTP 207 Multi-Status for Depth:0 PROPFIND on {norm}, got HTTP {resp.status_code}."
+            )
         items = self._parse_propfind_xml(resp.text, requested_rel_path=norm)
-        return items[0] if items else None
+        for item in items:
+            if item.rel_path == norm:
+                return item
+        raise WebDAVProtocolError(
+            f"WebDAV Depth:0 PROPFIND for {norm} returned HTTP 207 with no matching resource entry."
+        )
 
     def propfind_depth1(self, rel_path: str = "/") -> tuple[RemoteItem, list[RemoteItem]]:
         """Performs a Depth:1 PROPFIND request on a single dirty directory."""
@@ -280,6 +348,10 @@ class OwnCloudWebDAVClient:
             timeout=self.config.request_timeout_sec,
         )
         resp.raise_for_status()
+        if resp.status_code != 207:
+            raise WebDAVProtocolError(
+                f"Expected HTTP 207 Multi-Status for Depth:1 PROPFIND on {norm}, got HTTP {resp.status_code}."
+            )
         items = self._parse_propfind_xml(resp.text, requested_rel_path=norm)
         target: RemoteItem | None = None
         children: list[RemoteItem] = []
@@ -289,11 +361,27 @@ class OwnCloudWebDAVClient:
             else:
                 children.append(item)
         if target is None:
-            target = RemoteItem(rel_path=norm, is_dir=True, etag="")
+            raise WebDAVProtocolError(
+                f"WebDAV Depth:1 PROPFIND for {norm} did not include the target directory itself; "
+                "refusing to treat listing as empty."
+            )
+        if not target.is_dir:
+            raise WebDAVProtocolError(
+                f"WebDAV Depth:1 PROPFIND target {norm} is not a collection (directory)."
+            )
         return target, children
 
-    def download_file(self, rel_path: str, local_target: Path, expected_mtime: float = 0.0) -> tuple[str, float, int]:
-        """Atomically downloads a remote file via a temporary file and preserves mtime."""
+    def download_file(
+        self,
+        rel_path: str,
+        local_target: Path,
+        expected_mtime: float = 0.0,
+        *,
+        expected_size: int | None = None,
+        expected_checksum: str | None = None,
+        expected_etag: str | None = None,
+    ) -> tuple[str, float, int]:
+        """Atomically downloads a remote file via a temporary file, verifying integrity before replace."""
         self.get_requests += 1
         local_target.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = local_target.with_name(f".{local_target.name}.ocsync.tmp.{os.getpid()}")
@@ -304,11 +392,62 @@ class OwnCloudWebDAVClient:
                 timeout=self.config.request_timeout_sec,
             ) as resp:
                 resp.raise_for_status()
-                etag = self._clean_etag(resp.headers.get("ETag", ""))
+                if resp.status_code != 200:
+                    raise WebDAVProtocolError(
+                        f"Expected HTTP 200 OK for GET on {rel_path}, got HTTP {resp.status_code}."
+                    )
+                etag = (
+                    self._clean_etag(resp.headers.get("ETag", ""))
+                    or self._clean_etag(resp.headers.get("OC-ETag", ""))
+                )
+                content_encoding = (resp.headers.get("Content-Encoding") or "").strip().lower()
+                raw_content_length = (resp.headers.get("Content-Length") or "").strip()
+                expected_content_length: int | None = None
+                if raw_content_length and content_encoding in ("", "identity"):
+                    try:
+                        parsed_cl = int(raw_content_length)
+                        if parsed_cl >= 0:
+                            expected_content_length = parsed_cl
+                    except ValueError:
+                        logger.warning(
+                            "Ignoring unparseable Content-Length header %r for %s",
+                            raw_content_length,
+                            rel_path,
+                        )
+
+                bytes_written = 0
                 with open(tmp_path, "wb") as f:
                     for chunk in resp.iter_content(chunk_size=1024 * 256):
                         if chunk:
                             f.write(chunk)
+                            bytes_written += len(chunk)
+
+            if expected_content_length is not None and bytes_written != expected_content_length:
+                raise WebDAVProtocolError(
+                    f"Truncated download for {rel_path}: received {bytes_written} bytes, "
+                    f"Content-Length header declared {expected_content_length} bytes."
+                )
+
+            cleaned_expected_etag = self._clean_etag(expected_etag) if expected_etag else ""
+            etag_changed = bool(cleaned_expected_etag and etag and etag != cleaned_expected_etag)
+            if etag_changed:
+                if expected_content_length is None:
+                    raise WebDAVProtocolError(
+                        f"Remote file {rel_path} changed during chunked download "
+                        f"(ETag {cleaned_expected_etag} -> {etag}) without Content-Length verification."
+                    )
+            else:
+                if expected_size is not None and bytes_written != expected_size:
+                    raise WebDAVProtocolError(
+                        f"Download size mismatch for {rel_path}: received {bytes_written} bytes, "
+                        f"expected {expected_size} bytes."
+                    )
+                if expected_checksum:
+                    checksum_ok = verify_file_checksum(tmp_path, expected_checksum)
+                    if checksum_ok is False:
+                        raise WebDAVProtocolError(
+                            f"Download checksum mismatch for {rel_path}; discarding corrupted temp file."
+                        )
 
             if expected_mtime > 0:
                 os.utime(tmp_path, (expected_mtime, expected_mtime))
@@ -323,8 +462,25 @@ class OwnCloudWebDAVClient:
                 except OSError:
                     pass
 
-    def upload_file(self, rel_path: str, local_source: Path) -> str:
-        """Uploads a local file to ownCloud with X-OC-MTime and returns its new remote ETag."""
+    @classmethod
+    def _format_etag_header(cls, etag: str) -> str | None:
+        stripped = etag.strip()
+        if stripped == "*":
+            return "*"
+        cleaned = cls._clean_etag(stripped)
+        if not cleaned:
+            return None
+        return f'"{cleaned}"'
+
+    def upload_file(
+        self,
+        rel_path: str,
+        local_source: Path,
+        *,
+        if_match: str | None = None,
+        if_none_match: str | None = None,
+    ) -> str:
+        """Uploads a local file to ownCloud with X-OC-MTime and optional conditional ETag headers."""
         self.put_requests += 1
         stat = local_source.stat()
         mtime_int = int(stat.st_mtime)
@@ -332,6 +488,13 @@ class OwnCloudWebDAVClient:
             "X-OC-MTime": str(mtime_int),
             "Content-Type": "application/octet-stream",
         }
+        formatted_if_match = self._format_etag_header(if_match) if if_match else None
+        if formatted_if_match:
+            headers["If-Match"] = formatted_if_match
+        elif if_none_match:
+            formatted_if_none_match = self._format_etag_header(if_none_match)
+            if formatted_if_none_match:
+                headers["If-None-Match"] = formatted_if_none_match
         with open(local_source, "rb") as f:
             resp = self.session.put(
                 self._url_for(rel_path),
@@ -340,7 +503,10 @@ class OwnCloudWebDAVClient:
                 timeout=self.config.request_timeout_sec,
             )
         resp.raise_for_status()
-        etag = self._clean_etag(resp.headers.get("ETag", "") or resp.headers.get("OC-ETag", ""))
+        etag = (
+            self._clean_etag(resp.headers.get("ETag", ""))
+            or self._clean_etag(resp.headers.get("OC-ETag", ""))
+        )
         if not etag:
             item = self.propfind_depth0(rel_path)
             etag = item.etag if item else str(int(time.time()))
@@ -360,18 +526,33 @@ class OwnCloudWebDAVClient:
         item = self.propfind_depth0(rel_path)
         return item.etag if item else ""
 
-    def delete(self, rel_path: str) -> None:
-        """Deletes a remote file or directory."""
+    def delete(self, rel_path: str, *, if_match: str | None = None) -> None:
+        """Deletes a remote file or directory with optional If-Match conditional guard."""
         self.delete_requests += 1
+        formatted_if_match = self._format_etag_header(if_match) if if_match else None
+        headers = {"If-Match": formatted_if_match} if formatted_if_match else None
         resp = self.session.delete(
             self._url_for(rel_path),
+            headers=headers,
             timeout=self.config.request_timeout_sec,
         )
         if resp.status_code not in (200, 204, 404):
             resp.raise_for_status()
 
     def _parse_propfind_xml(self, xml_text: str, requested_rel_path: str) -> list[RemoteItem]:
-        root = ET.fromstring(xml_text)
+        try:
+            root = ET.fromstring(xml_text)
+        except ET.ParseError as exc:
+            raise WebDAVProtocolError(
+                f"Malformed WebDAV PROPFIND XML for {requested_rel_path}: {exc}"
+            ) from exc
+
+        local_root_tag = root.tag.rsplit("}", 1)[-1].lower()
+        if local_root_tag != "multistatus":
+            raise WebDAVProtocolError(
+                f"Unexpected WebDAV XML root element <{root.tag}> for {requested_rel_path}; expected <multistatus>."
+            )
+
         results: list[RemoteItem] = []
 
         for response_el in root.findall("d:response", NS):
@@ -383,61 +564,115 @@ class OwnCloudWebDAVClient:
             if rel_path is None:
                 continue
 
-            prop_el = None
+            response_status_el = response_el.find("d:status", NS)
+            if (
+                response_status_el is not None
+                and response_status_el.text
+                and re.match(
+                    r"^\s*HTTP/\d+(?:\.\d+)?\s+5\d\d(?:\s|$)",
+                    response_status_el.text,
+                    flags=re.IGNORECASE,
+                )
+            ):
+                raise WebDAVProtocolError(
+                    f"WebDAV PROPFIND for {requested_rel_path} returned server error "
+                    f"status for {rel_path}: {response_status_el.text.strip()}"
+                )
+
+            ok_props: list[ET.Element] = []
             for propstat in response_el.findall("d:propstat", NS):
                 status_el = propstat.find("d:status", NS)
-                if status_el is not None and status_el.text and " 200 " in status_el.text:
-                    prop_el = propstat.find("d:prop", NS)
-                    break
-            if prop_el is None:
-                propstat = response_el.find("d:propstat", NS)
-                if propstat is not None:
-                    prop_el = propstat.find("d:prop", NS)
-            if prop_el is None:
+                if status_el is not None and status_el.text:
+                    status_text = status_el.text
+                    if re.match(
+                        r"^\s*HTTP/\d+(?:\.\d+)?\s+200(?:\s|$)",
+                        status_text,
+                        flags=re.IGNORECASE,
+                    ):
+                        prop = propstat.find("d:prop", NS)
+                        if prop is not None:
+                            ok_props.append(prop)
+                    elif re.match(
+                        r"^\s*HTTP/\d+(?:\.\d+)?\s+5\d\d(?:\s|$)",
+                        status_text,
+                        flags=re.IGNORECASE,
+                    ):
+                        raise WebDAVProtocolError(
+                            f"WebDAV PROPFIND for {requested_rel_path} returned server error "
+                            f"propstat for {rel_path}: {status_text.strip()}"
+                        )
+            if not ok_props:
                 continue
 
-            resourcetype_el = prop_el.find("d:resourcetype", NS)
-            is_dir = (
-                resourcetype_el is not None
-                and resourcetype_el.find("d:collection", NS) is not None
-            )
-
-            etag_el = prop_el.find("d:getetag", NS)
-            etag = self._clean_etag(etag_el.text if etag_el is not None and etag_el.text else "")
-
-            id_el = prop_el.find("oc:id", NS)
-            file_id = id_el.text.strip() if id_el is not None and id_el.text else None
-
-            size = 0
-            size_el = prop_el.find("oc:size", NS)
-            if size_el is None or not size_el.text:
-                size_el = prop_el.find("d:getcontentlength", NS)
-            if size_el is not None and size_el.text:
-                try:
-                    size = int(size_el.text.strip())
-                except ValueError:
-                    size = 0
-
+            is_dir = False
+            etag = ""
+            file_id: str | None = None
+            oc_size_val: int | None = None
+            content_length_val: int | None = None
             mtime = 0.0
-            lastmod_el = prop_el.find("d:getlastmodified", NS)
-            if lastmod_el is not None and lastmod_el.text:
-                try:
-                    dt = email.utils.parsedate_to_datetime(lastmod_el.text.strip())
-                    mtime = dt.timestamp()
-                except Exception:
-                    mtime = 0.0
+            cs_parts: list[str] = []
 
-            checksum: str | None = None
-            checksums_el = prop_el.find("oc:checksums", NS)
-            if checksums_el is not None:
-                cs_parts: list[str] = []
-                for cs_el in checksums_el.findall("oc:checksum", NS):
-                    if cs_el.text and cs_el.text.strip():
-                        cs_parts.append(cs_el.text.strip())
-                if not cs_parts and checksums_el.text and checksums_el.text.strip():
-                    cs_parts.append(checksums_el.text.strip())
-                if cs_parts:
-                    checksum = " ".join(cs_parts)
+            for prop_el in ok_props:
+                if not is_dir:
+                    resourcetype_el = prop_el.find("d:resourcetype", NS)
+                    if (
+                        resourcetype_el is not None
+                        and resourcetype_el.find("d:collection", NS) is not None
+                    ):
+                        is_dir = True
+
+                if not etag:
+                    etag_el = prop_el.find("d:getetag", NS)
+                    if etag_el is not None and etag_el.text:
+                        etag = self._clean_etag(etag_el.text)
+
+                if file_id is None:
+                    id_el = prop_el.find("oc:id", NS)
+                    if id_el is not None and id_el.text and id_el.text.strip():
+                        file_id = id_el.text.strip()
+
+                if oc_size_val is None:
+                    oc_size_el = prop_el.find("oc:size", NS)
+                    if oc_size_el is not None and oc_size_el.text:
+                        try:
+                            parsed_oc_size = int(oc_size_el.text.strip())
+                            if parsed_oc_size >= 0:
+                                oc_size_val = parsed_oc_size
+                        except ValueError:
+                            pass
+
+                if content_length_val is None:
+                    cl_el = prop_el.find("d:getcontentlength", NS)
+                    if cl_el is not None and cl_el.text:
+                        try:
+                            parsed_cl_size = int(cl_el.text.strip())
+                            if parsed_cl_size >= 0:
+                                content_length_val = parsed_cl_size
+                        except ValueError:
+                            pass
+
+                if mtime == 0.0:
+                    lastmod_el = prop_el.find("d:getlastmodified", NS)
+                    if lastmod_el is not None and lastmod_el.text:
+                        try:
+                            dt = email.utils.parsedate_to_datetime(lastmod_el.text.strip())
+                            mtime = dt.timestamp()
+                        except Exception:
+                            mtime = 0.0
+
+                checksums_el = prop_el.find("oc:checksums", NS)
+                if checksums_el is not None:
+                    found_child_cs = False
+                    for cs_el in checksums_el.findall("oc:checksum", NS):
+                        if cs_el.text and cs_el.text.strip():
+                            cs_parts.append(cs_el.text.strip())
+                            found_child_cs = True
+                    if not found_child_cs and checksums_el.text and checksums_el.text.strip():
+                        cs_parts.append(checksums_el.text.strip())
+
+            size_known = oc_size_val is not None or content_length_val is not None
+            size = oc_size_val if oc_size_val is not None else (content_length_val or 0)
+            checksum = " ".join(cs_parts) if cs_parts else None
 
             results.append(
                 RemoteItem(
@@ -448,6 +683,7 @@ class OwnCloudWebDAVClient:
                     size=size,
                     mtime=mtime,
                     checksum=checksum,
+                    size_known=size_known,
                 )
             )
         return results
@@ -473,4 +709,5 @@ class OwnCloudWebDAVClient:
 
     @staticmethod
     def _clean_etag(raw: str) -> str:
-        return raw.strip().strip('"').strip("'")
+        cleaned = re.sub(r"^[wW]/", "", raw.strip()).strip()
+        return cleaned.strip('"').strip("'")

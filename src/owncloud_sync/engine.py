@@ -1,19 +1,26 @@
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import logging
 import os
 import shutil
 import threading
 import time
-import zlib
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+import requests
+
 from .config import SyncConfig
 from .state import StateDB, SyncEntry
-from .webdav import OwnCloudWebDAVClient, RemoteItem
+from .webdav import (
+    OwnCloudWebDAVClient,
+    RemoteItem,
+    WebDAVProtocolError,
+    parse_remote_checksums,
+    verify_file_checksum,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +61,9 @@ class SyncEngine:
         self._suppressed_lock = threading.Lock()
         self._suppressed_paths: dict[str, float] = {}
         self._remote_walk_uploaded_parents: set[str] | None = None
+        self._pending_remote_deletions: list[SyncEntry] | None = None
+        self._deferred_dir_upserts: dict[str, tuple[RemoteItem, Path]] | None = None
+        self._batch_had_precondition_failure: bool = False
 
         self.config.local_dir.mkdir(parents=True, exist_ok=True)
 
@@ -61,6 +71,11 @@ class SyncEngine:
         norm = SyncConfig.normalize_rel_path(rel_path)
         with self._suppressed_lock:
             self._suppressed_paths[norm] = time.monotonic() + duration_sec
+
+    def unsuppress_local_path(self, rel_path: str) -> None:
+        norm = SyncConfig.normalize_rel_path(rel_path)
+        with self._suppressed_lock:
+            self._suppressed_paths.pop(norm, None)
 
     def is_local_path_suppressed(self, rel_path: str) -> bool:
         norm = SyncConfig.normalize_rel_path(rel_path)
@@ -153,6 +168,8 @@ class SyncEngine:
             if (
                 not force_full_tree
                 and stored_root is not None
+                and stored_root.remote_etag
+                and root_item.etag
                 and stored_root.remote_etag == root_item.etag
             ):
                 self.stats.skipped_unchanged_roots += 1
@@ -166,18 +183,83 @@ class SyncEngine:
                 stored_root.remote_etag if stored_root else "<initial>",
                 root_item.etag,
             )
+            tracked_files_before = self.state.count_entries()[1]
             self._remote_walk_uploaded_parents = set()
+            self._pending_remote_deletions = []
+            self._deferred_dir_upserts = {}
+            self._batch_had_precondition_failure = False
             try:
                 self._sync_remote_directory("/")
-                if self._remote_walk_uploaded_parents:
+                if self._pending_remote_deletions:
+                    self._check_mass_deletion_guard(
+                        self._pending_remote_deletions, tracked_files_before
+                    )
+                    for entry in self._pending_remote_deletions:
+                        self._handle_remote_deletion(entry)
+                    for rel_dir in sorted(
+                        self._deferred_dir_upserts.keys(),
+                        key=lambda p: (-p.count("/"), p),
+                    ):
+                        d_item, d_local = self._deferred_dir_upserts[rel_dir]
+                        stat_mtime = d_local.stat().st_mtime if d_local.exists() else 0.0
+                        self.state.upsert(
+                            rel_dir,
+                            is_dir=True,
+                            remote_etag=d_item.etag,
+                            remote_file_id=d_item.file_id,
+                            local_mtime=stat_mtime,
+                            local_size=0,
+                        )
+                if (
+                    self._remote_walk_uploaded_parents
+                    and not self._batch_had_precondition_failure
+                ):
                     self._refresh_ancestor_etags(self._remote_walk_uploaded_parents)
             finally:
                 self._remote_walk_uploaded_parents = None
+                self._pending_remote_deletions = None
+                self._deferred_dir_upserts = None
+                self._batch_had_precondition_failure = False
             self.stats.last_sync_timestamp = time.time()
             return True
 
-    def _sync_remote_directory(self, rel_dir: str) -> None:
-        """Traverses a single dirty remote directory and only recurses into dirty children."""
+    def _check_mass_deletion_guard(
+        self, pending_deletions: list[SyncEntry], tracked_files_before: int
+    ) -> None:
+        """Aborts remote deletions if a single sync pass attempts to delete too large a fraction of tracked files."""
+        ratio_limit = self.config.max_remote_delete_ratio
+        min_files = self.config.min_tracked_files_for_delete_guard
+        if ratio_limit <= 0 or tracked_files_before < min_files:
+            return
+        planned_deleted_files = 0
+        for entry in pending_deletions:
+            if entry.is_dir:
+                planned_deleted_files += self.state.count_files_in_subtree(entry.rel_path)
+            else:
+                planned_deleted_files += 1
+        if planned_deleted_files <= 0:
+            return
+        delete_ratio = planned_deleted_files / tracked_files_before
+        if delete_ratio >= ratio_limit:
+            logger.error(
+                "Mass-deletion circuit breaker tripped: remote sync attempted to delete %d of %d "
+                "tracked files (%.1f%% >= %.1f%% threshold). Refusing local deletions to protect data; "
+                "adjust SYNC_MAX_REMOTE_DELETE_RATIO if intentional.",
+                planned_deleted_files,
+                tracked_files_before,
+                delete_ratio * 100.0,
+                ratio_limit * 100.0,
+            )
+            raise WebDAVProtocolError(
+                f"Mass-deletion circuit breaker tripped ({planned_deleted_files}/{tracked_files_before} tracked files)."
+            )
+
+    def _sync_remote_directory(self, rel_dir: str) -> bool:
+        """Traverses a single dirty remote directory and only recurses into dirty children.
+
+        Returns True if this directory or any descendant deferred a remote deletion for the
+        pass-level mass-deletion circuit breaker.
+        """
         self.stats.selective_folder_scans += 1
         dir_item, remote_children = self.client.propfind_depth1(rel_dir)
 
@@ -194,6 +276,7 @@ class SyncEngine:
 
         stored_children = self.state.get_children(rel_dir)
         seen_remote_paths: set[str] = set()
+        has_deferred_deletions = False
 
         for child in remote_children:
             if self.config.is_ignored(child.rel_path):
@@ -206,12 +289,15 @@ class SyncEngine:
                 if (
                     stored is not None
                     and stored.is_dir
+                    and stored.remote_etag
+                    and child.etag
                     and stored.remote_etag == child.etag
                     and child_local_dir.is_dir()
                 ):
                     self.stats.pruned_unchanged_dirs += 1
                     continue
-                self._sync_remote_directory(child.rel_path)
+                if self._sync_remote_directory(child.rel_path):
+                    has_deferred_deletions = True
             else:
                 self._reconcile_remote_file(child, stored)
 
@@ -219,18 +305,26 @@ class SyncEngine:
         for stored_path, stored_entry in stored_children.items():
             if stored_path in seen_remote_paths or self.config.is_ignored(stored_path):
                 continue
-            self._handle_remote_deletion(stored_entry)
+            if self._pending_remote_deletions is not None:
+                self._pending_remote_deletions.append(stored_entry)
+                has_deferred_deletions = True
+            else:
+                self._handle_remote_deletion(stored_entry)
 
-        # Record the directory's current ETag once its children are synced
-        stat_mtime = local_dir.stat().st_mtime if local_dir.exists() else 0.0
-        self.state.upsert(
-            rel_dir,
-            is_dir=True,
-            remote_etag=dir_item.etag,
-            remote_file_id=dir_item.file_id,
-            local_mtime=stat_mtime,
-            local_size=0,
-        )
+        # Record the directory's current ETag once its children are synced (or defer until circuit breaker passes)
+        if has_deferred_deletions and self._deferred_dir_upserts is not None:
+            self._deferred_dir_upserts[rel_dir] = (dir_item, local_dir)
+        else:
+            stat_mtime = local_dir.stat().st_mtime if local_dir.exists() else 0.0
+            self.state.upsert(
+                rel_dir,
+                is_dir=True,
+                remote_etag=dir_item.etag,
+                remote_file_id=dir_item.file_id,
+                local_mtime=stat_mtime,
+                local_size=0,
+            )
+        return has_deferred_deletions
 
     def _reconcile_remote_file(
         self, remote_item: RemoteItem, stored: SyncEntry | None
@@ -246,6 +340,8 @@ class SyncEngine:
         if (
             stored is not None
             and not stored.is_dir
+            and stored.remote_etag
+            and remote_item.etag
             and stored.remote_etag == remote_item.etag
             and local_exists
         ):
@@ -255,7 +351,11 @@ class SyncEngine:
             if not self.config.allows_local_to_remote:
                 return
             # Remote did not change, but local file was modified -> upload local!
-            self._upload_local_file(remote_item.rel_path, local_file)
+            self._upload_local_file(
+                remote_item.rel_path,
+                local_file,
+                expected_etag=stored.remote_etag,
+            )
             return
 
         # Remote file is either new or its ETag changed
@@ -267,14 +367,20 @@ class SyncEngine:
             )
             # When reconnecting to a non-empty folder (stored is None) or when an ETag changed,
             # check if the local file already has identical content (via oc:checksums or size+mtime).
-            if stat.st_size == remote_item.size:
+            size_known = remote_item.size_known or remote_item.size > 0
+            size_matches = size_known and stat.st_size == remote_item.size
+            if size_matches or (not size_known and remote_item.checksum):
                 checksum_match = self._local_file_matches_remote_checksum(
                     local_file, remote_item.checksum
                 )
                 is_identical = (
                     checksum_match
                     if checksum_match is not None
-                    else (stored is None and abs(stat.st_mtime - remote_item.mtime) < 2.0)
+                    else (
+                        size_matches
+                        and stored is None
+                        and abs(stat.st_mtime - remote_item.mtime) < 2.0
+                    )
                 )
                 if is_identical:
                     if remote_item.mtime > 0 and abs(stat.st_mtime - remote_item.mtime) >= 2.0:
@@ -309,18 +415,7 @@ class SyncEngine:
     @staticmethod
     def parse_remote_checksums(checksum_str: str | None) -> dict[str, str]:
         """Parses ownCloud/oCIS '<oc:checksum>SHA1:hex MD5:hex ADLER32:hex</oc:checksum>' into {algo: hex}."""
-        if not checksum_str:
-            return {}
-        parsed: dict[str, str] = {}
-        for token in checksum_str.strip().split():
-            if ":" not in token:
-                continue
-            algo, digest = token.split(":", 1)
-            algo_clean = algo.strip().lower()
-            digest_clean = digest.strip().lower()
-            if algo_clean and digest_clean:
-                parsed[algo_clean] = digest_clean
-        return parsed
+        return parse_remote_checksums(checksum_str)
 
     @classmethod
     def _local_file_matches_remote_checksum(
@@ -330,35 +425,121 @@ class SyncEngine:
         Compares a local file against ownCloud/oCIS remote checksums (SHA256, SHA1, MD5, ADLER32).
         Returns True if identical, False if content differs, or None if no supported checksum is available.
         """
-        checksums = cls.parse_remote_checksums(remote_checksum_str)
-        if not checksums:
-            return None
+        return verify_file_checksum(local_file, remote_checksum_str)
 
-        for algo in ("sha256", "sha1", "md5"):
-            if algo in checksums:
-                expected = checksums[algo]
-                hasher = hashlib.new(algo)
-                try:
-                    with open(local_file, "rb") as f:
-                        while chunk := f.read(1024 * 256):
-                            hasher.update(chunk)
-                except OSError:
-                    return None
-                return hasher.hexdigest().lower() == expected
+    @staticmethod
+    def _next_conflict_path_with_index(
+        local_file: Path, timestamp: str, start_index: int = 1
+    ) -> tuple[Path, int]:
+        idx = max(1, start_index)
+        while True:
+            suffix_part = "" if idx == 1 else f" {idx}"
+            candidate = local_file.with_name(
+                f"{local_file.stem} (conflict {timestamp}{suffix_part}){local_file.suffix}"
+            )
+            if not candidate.exists():
+                return candidate, idx
+            idx += 1
 
-        if "adler32" in checksums:
-            expected = checksums["adler32"].lstrip("0") or "0"
-            adler = 1
+    @classmethod
+    def _next_conflict_path(cls, local_file: Path, timestamp: str, start_index: int = 1) -> Path:
+        candidate, _ = cls._next_conflict_path_with_index(
+            local_file, timestamp, start_index=start_index
+        )
+        return candidate
+
+    def _upload_conflict_copy(
+        self,
+        conflict_rel: str,
+        conflict_local: Path,
+        orig_local: Path,
+        timestamp: str,
+        initial_index: int = 1,
+    ) -> None:
+        curr_rel = conflict_rel
+        curr_local = conflict_local
+        next_idx = max(2, initial_index + 1)
+        for _attempt in range(20):
             try:
-                with open(local_file, "rb") as f:
-                    while chunk := f.read(1024 * 256):
-                        adler = zlib.adler32(chunk, adler)
-            except OSError:
-                return None
-            actual = f"{adler & 0xFFFFFFFF:08x}".lstrip("0") or "0"
-            return actual.lower() == expected
+                stat = curr_local.stat()
+                etag = self.client.upload_file(
+                    curr_rel,
+                    curr_local,
+                    if_none_match="*" if self.config.allows_remote_to_local else None,
+                )
+                self.state.upsert(
+                    curr_rel,
+                    is_dir=False,
+                    remote_etag=etag,
+                    local_mtime=stat.st_mtime,
+                    local_size=stat.st_size,
+                )
+                if self._remote_walk_uploaded_parents is not None:
+                    self._remote_walk_uploaded_parents.add(StateDB.parent_of(curr_rel) or "/")
+                self.stats.files_uploaded += 1
+                logger.info("Uploaded conflict copy: %s (%d bytes)", curr_rel, stat.st_size)
+                return
+            except requests.HTTPError as exc:
+                if (
+                    exc.response is None
+                    or exc.response.status_code != 412
+                    or not self.config.allows_remote_to_local
+                ):
+                    self.unsuppress_local_path(curr_rel)
+                    raise
+                # Remote conflict copy with this exact name already exists; disambiguate locally and retry.
+                self._batch_had_precondition_failure = True
+                self._invalidate_ancestor_dir_etags(curr_rel)
+                new_local, picked_idx = self._next_conflict_path_with_index(
+                    orig_local, timestamp, start_index=next_idx
+                )
+                next_idx = picked_idx + 1
+                new_rel = self.rel_path_for(new_local)
+                if new_rel:
+                    self.suppress_local_path(new_rel)
+                curr_local.rename(new_local)
+                curr_local = new_local
+                curr_rel = new_rel or curr_rel
+            except Exception:
+                self.unsuppress_local_path(curr_rel)
+                raise
 
-        return None
+        # Fallback if 20 remote conflict copies already existed in the exact same second:
+        # use a unique random suffix with If-None-Match: * so we never overwrite another client's conflict copy.
+        while True:
+            token = uuid.uuid4().hex[:8]
+            unique_local = orig_local.with_name(
+                f"{orig_local.stem} (conflict {timestamp} {token}){orig_local.suffix}"
+            )
+            if not unique_local.exists():
+                break
+        unique_rel = self.rel_path_for(unique_local)
+        if unique_rel:
+            self.suppress_local_path(unique_rel)
+        curr_local.rename(unique_local)
+        curr_local = unique_local
+        curr_rel = unique_rel or curr_rel
+        try:
+            stat = curr_local.stat()
+            etag = self.client.upload_file(
+                curr_rel,
+                curr_local,
+                if_none_match="*" if self.config.allows_remote_to_local else None,
+            )
+            self.state.upsert(
+                curr_rel,
+                is_dir=False,
+                remote_etag=etag,
+                local_mtime=stat.st_mtime,
+                local_size=stat.st_size,
+            )
+            if self._remote_walk_uploaded_parents is not None:
+                self._remote_walk_uploaded_parents.add(StateDB.parent_of(curr_rel) or "/")
+            self.stats.files_uploaded += 1
+            logger.info("Uploaded conflict copy: %s (%d bytes)", curr_rel, stat.st_size)
+        except Exception:
+            self.unsuppress_local_path(curr_rel)
+            raise
 
     def _resolve_conflict(self, remote_item: RemoteItem, local_file: Path) -> None:
         self.stats.conflicts_resolved += 1
@@ -371,7 +552,7 @@ class SyncEngine:
 
         if policy == "local_wins":
             if self.config.allows_local_to_remote:
-                self._upload_local_file(remote_item.rel_path, local_file)
+                self._upload_local_file(remote_item.rel_path, local_file, force_overwrite=True)
             else:
                 stat = local_file.stat()
                 self.state.upsert(
@@ -388,18 +569,21 @@ class SyncEngine:
             self._download_remote_file(remote_item, local_file)
             return
 
-        # Default: keep_both — preserve local copy under conflict filename and upload it
+        # Default: keep_both — preserve local copy under disambiguated conflict filename and upload it
         timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
-        conflict_name = f"{local_file.stem} (conflict {timestamp}){local_file.suffix}"
-        conflict_local = local_file.with_name(conflict_name)
+        conflict_local, conflict_idx = self._next_conflict_path_with_index(local_file, timestamp)
         conflict_rel = self.rel_path_for(conflict_local)
 
         if conflict_rel:
             self.suppress_local_path(conflict_rel)
-        shutil.copy2(local_file, conflict_local)
-
-        # Download authoritative remote version to original path
-        self._download_remote_file(remote_item, local_file)
+        try:
+            shutil.copy2(local_file, conflict_local)
+            # Download authoritative remote version to original path
+            self._download_remote_file(remote_item, local_file)
+        except Exception:
+            if conflict_rel:
+                self.unsuppress_local_path(conflict_rel)
+            raise
 
         # Also upload the preserved conflict file so both copies exist on ownCloud and NAS
         if (
@@ -407,15 +591,31 @@ class SyncEngine:
             and conflict_rel
             and not self.config.is_ignored(conflict_rel)
         ):
-            self._upload_local_file(conflict_rel, conflict_local)
+            self._upload_conflict_copy(
+                conflict_rel,
+                conflict_local,
+                local_file,
+                timestamp,
+                initial_index=conflict_idx,
+            )
 
     def _download_remote_file(self, remote_item: RemoteItem, local_file: Path) -> None:
         self.suppress_local_path(remote_item.rel_path)
-        etag, local_mtime, local_size = self.client.download_file(
-            remote_item.rel_path,
-            local_file,
-            expected_mtime=remote_item.mtime,
+        expected_size = (
+            remote_item.size if (remote_item.size_known or remote_item.size > 0) else None
         )
+        try:
+            etag, local_mtime, local_size = self.client.download_file(
+                remote_item.rel_path,
+                local_file,
+                expected_mtime=remote_item.mtime,
+                expected_size=expected_size,
+                expected_checksum=remote_item.checksum,
+                expected_etag=remote_item.etag or None,
+            )
+        except Exception:
+            self.unsuppress_local_path(remote_item.rel_path)
+            raise
         final_etag = etag or remote_item.etag
         self.state.upsert(
             remote_item.rel_path,
@@ -442,7 +642,7 @@ class SyncEngine:
                         "File %s was deleted remotely but modified locally; re-uploading local copy.",
                         stored.rel_path,
                     )
-                    self._upload_local_file(stored.rel_path, local_target)
+                    self._upload_local_file(stored.rel_path, local_target, is_new_file=True)
                 else:
                     self.state.remove_subtree(stored.rel_path)
                     logger.info(
@@ -508,7 +708,7 @@ class SyncEngine:
                 for frel, fpath in sorted(preserved_files, key=lambda item: item[0]):
                     parent_rel = StateDB.parent_of(frel) or "/"
                     self._ensure_remote_dir_chain(parent_rel, affected_parents)
-                    self._upload_local_file(frel, fpath)
+                    self._upload_local_file(frel, fpath, is_new_file=True)
                     affected_parents.add(parent_rel)
                 if self._remote_walk_uploaded_parents is not None:
                     self._remote_walk_uploaded_parents.update(affected_parents)
@@ -557,48 +757,63 @@ class SyncEngine:
 
             affected_parents: set[str] = set()
             actions_taken = 0
+            self._batch_had_precondition_failure = False
+            try:
+                for rel_path in normalized:
+                    if rel_path == "/" or self.is_local_path_suppressed(rel_path):
+                        continue
 
-            for rel_path in normalized:
-                if rel_path == "/" or self.is_local_path_suppressed(rel_path):
-                    continue
+                    local_target = self.local_path_for(rel_path)
+                    stored = self.state.get(rel_path)
 
-                local_target = self.local_path_for(rel_path)
-                stored = self.state.get(rel_path)
-
-                if local_target.exists():
-                    if local_target.is_dir():
-                        if stored is None or not stored.is_dir:
-                            self._ensure_remote_dir_chain(rel_path, affected_parents)
+                    if local_target.exists():
+                        if local_target.is_dir():
+                            if stored is None or not stored.is_dir:
+                                self._ensure_remote_dir_chain(rel_path, affected_parents)
+                                actions_taken += 1
+                            # Also scan inside newly created/moved local directory for files
+                            actions_taken += self._scan_local_subtree(rel_path, affected_parents)
+                        elif local_target.is_file():
+                            stat = local_target.stat()
+                            if (
+                                stored is not None
+                                and not stored.is_dir
+                                and not self._is_locally_modified(stat.st_mtime, stat.st_size, stored)
+                            ):
+                                continue
+                            parent = StateDB.parent_of(rel_path) or "/"
+                            self._ensure_remote_dir_chain(parent, affected_parents)
+                            uploaded_cleanly = self._upload_local_file(
+                                rel_path,
+                                local_target,
+                                expected_etag=(
+                                    stored.remote_etag
+                                    if stored is not None and not stored.is_dir and stored.remote_etag
+                                    else None
+                                ),
+                                is_new_file=(stored is None),
+                            )
+                            if uploaded_cleanly:
+                                affected_parents.add(parent)
                             actions_taken += 1
-                        # Also scan inside newly created/moved local directory for files
-                        actions_taken += self._scan_local_subtree(rel_path, affected_parents)
-                    elif local_target.is_file():
-                        stat = local_target.stat()
-                        if (
-                            stored is not None
-                            and not stored.is_dir
-                            and not self._is_locally_modified(stat.st_mtime, stat.st_size, stored)
-                        ):
-                            continue
-                        parent = StateDB.parent_of(rel_path) or "/"
-                        self._ensure_remote_dir_chain(parent, affected_parents)
-                        self._upload_local_file(rel_path, local_target)
-                        affected_parents.add(parent)
-                        actions_taken += 1
-                else:
-                    # Local path was deleted
-                    if stored is not None:
-                        self.client.delete(rel_path)
-                        self.state.remove_subtree(rel_path)
-                        parent = StateDB.parent_of(rel_path) or "/"
-                        affected_parents.add(parent)
-                        self.stats.local_deletes_pushed_remotely += 1
-                        actions_taken += 1
-                        logger.info("Deleted remote path (removed locally): %s", rel_path)
+                    else:
+                        # Local path was deleted
+                        if stored is not None:
+                            deleted_cleanly = self._delete_remote_for_local_removal(
+                                rel_path, stored, local_target, reason="removed locally"
+                            )
+                            if deleted_cleanly:
+                                parent = StateDB.parent_of(rel_path) or "/"
+                                affected_parents.add(parent)
+                            actions_taken += 1
 
-            if affected_parents:
-                self._refresh_ancestor_etags(affected_parents)
-                self.stats.last_sync_timestamp = time.time()
+                if affected_parents and not self._batch_had_precondition_failure:
+                    self._refresh_ancestor_etags(affected_parents)
+                    self.stats.last_sync_timestamp = time.time()
+                elif actions_taken > 0:
+                    self.stats.last_sync_timestamp = time.time()
+            finally:
+                self._batch_had_precondition_failure = False
 
             return actions_taken
 
@@ -617,29 +832,34 @@ class SyncEngine:
                     )
                     return 0
             affected_parents: set[str] = set()
-            actions = self._scan_local_subtree("/", affected_parents)
-            # Also check if any tracked path was deleted locally while offline (shallowest first)
-            tracked_paths = sorted(
-                self.state.all_entries().keys(),
-                key=lambda p: (p.count("/"), p),
-            )
-            for rel_path in tracked_paths:
-                if rel_path == "/" or self.config.is_ignored(rel_path):
-                    continue
-                if self.state.get(rel_path) is None:
-                    # Already removed as part of a deleted parent directory subtree
-                    continue
-                local_target = self.local_path_for(rel_path)
-                if not local_target.exists():
-                    self.client.delete(rel_path)
-                    self.state.remove_subtree(rel_path)
-                    affected_parents.add(StateDB.parent_of(rel_path) or "/")
-                    self.stats.local_deletes_pushed_remotely += 1
-                    actions += 1
-                    logger.info("Deleted remote path (removed offline locally): %s", rel_path)
+            self._batch_had_precondition_failure = False
+            try:
+                actions = self._scan_local_subtree("/", affected_parents)
+                # Also check if any tracked path was deleted locally while offline (shallowest first)
+                tracked_paths = sorted(
+                    self.state.all_entries().keys(),
+                    key=lambda p: (p.count("/"), p),
+                )
+                for rel_path in tracked_paths:
+                    if rel_path == "/" or self.config.is_ignored(rel_path):
+                        continue
+                    stored_entry = self.state.get(rel_path)
+                    if stored_entry is None:
+                        # Already removed as part of a deleted parent directory subtree
+                        continue
+                    local_target = self.local_path_for(rel_path)
+                    if not local_target.exists():
+                        deleted_cleanly = self._delete_remote_for_local_removal(
+                            rel_path, stored_entry, local_target, reason="removed offline locally"
+                        )
+                        if deleted_cleanly:
+                            affected_parents.add(StateDB.parent_of(rel_path) or "/")
+                        actions += 1
 
-            if affected_parents:
-                self._refresh_ancestor_etags(affected_parents)
+                if affected_parents and not self._batch_had_precondition_failure:
+                    self._refresh_ancestor_etags(affected_parents)
+            finally:
+                self._batch_had_precondition_failure = False
             return actions
 
     def _scan_local_subtree(self, base_rel: str, affected_parents: set[str]) -> int:
@@ -689,8 +909,18 @@ class SyncEngine:
                     continue
                 parent = StateDB.parent_of(file_rel) or "/"
                 self._ensure_remote_dir_chain(parent, affected_parents)
-                self._upload_local_file(file_rel, file_local)
-                affected_parents.add(parent)
+                uploaded_cleanly = self._upload_local_file(
+                    file_rel,
+                    file_local,
+                    expected_etag=(
+                        stored_file.remote_etag
+                        if stored_file is not None and not stored_file.is_dir and stored_file.remote_etag
+                        else None
+                    ),
+                    is_new_file=(stored_file is None),
+                )
+                if uploaded_cleanly:
+                    affected_parents.add(parent)
                 actions += 1
 
         return actions
@@ -718,9 +948,192 @@ class SyncEngine:
                 parent = StateDB.parent_of(curr) or "/"
                 affected_parents.add(parent)
 
-    def _upload_local_file(self, rel_path: str, local_file: Path) -> None:
+    def _invalidate_ancestor_dir_etags(self, rel_path: str) -> None:
+        """Clears cached ancestor directory ETags so the next remote sync checks concurrent siblings."""
+        curr = StateDB.parent_of(rel_path)
+        while curr is not None:
+            if self.state.get(curr) is not None:
+                self.state.update_etag(curr, "")
+            curr = StateDB.parent_of(curr)
+
+    def _handle_upload_precondition_failed(self, rel_path: str, local_file: Path) -> None:
+        """Handles HTTP 412 Precondition Failed during two-way conditional upload."""
+        logger.warning(
+            "Remote file %s changed concurrently (HTTP 412 Precondition Failed); "
+            "fetching current remote state for conflict resolution.",
+            rel_path,
+        )
+        remote_item = self.client.propfind_depth0(rel_path)
+        if remote_item is None:
+            # Remote was deleted just before our conditional upload; re-upload local copy safely.
+            self._upload_local_file(rel_path, local_file, force_overwrite=True)
+            return
+        if remote_item.is_dir:
+            # Remote replaced the file with a directory; preserve local copy under a conflict name.
+            self.stats.conflicts_resolved += 1
+            timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+            conflict_local, conflict_idx = self._next_conflict_path_with_index(local_file, timestamp)
+            conflict_rel = self.rel_path_for(conflict_local)
+            if conflict_rel:
+                self.suppress_local_path(conflict_rel)
+            try:
+                shutil.copy2(local_file, conflict_local)
+                self.suppress_local_path(rel_path)
+                try:
+                    local_file.unlink()
+                except OSError:
+                    pass
+                self._sync_remote_directory(rel_path)
+            except Exception:
+                if conflict_rel:
+                    self.unsuppress_local_path(conflict_rel)
+                raise
+            if conflict_rel and not self.config.is_ignored(conflict_rel):
+                self._upload_conflict_copy(
+                    conflict_rel,
+                    conflict_local,
+                    local_file,
+                    timestamp,
+                    initial_index=conflict_idx,
+                )
+            return
+
         stat = local_file.stat()
-        etag = self.client.upload_file(rel_path, local_file)
+        size_known = remote_item.size_known or remote_item.size > 0
+        if (not size_known or stat.st_size == remote_item.size) and remote_item.checksum:
+            checksum_match = self._local_file_matches_remote_checksum(
+                local_file, remote_item.checksum
+            )
+            if checksum_match is True:
+                self.state.upsert(
+                    rel_path,
+                    is_dir=False,
+                    remote_etag=remote_item.etag,
+                    remote_file_id=remote_item.file_id,
+                    local_mtime=stat.st_mtime,
+                    local_size=stat.st_size,
+                )
+                self.stats.files_linked_existing += 1
+                logger.info(
+                    "Linked identical file after HTTP 412 without conflict copy: %s",
+                    rel_path,
+                )
+                return
+
+        self._resolve_conflict(remote_item, local_file)
+
+    def _delete_remote_for_local_removal(
+        self,
+        rel_path: str,
+        stored: SyncEntry,
+        local_target: Path,
+        *,
+        reason: str = "removed locally",
+    ) -> bool:
+        """
+        Deletes a remote path in response to a local deletion.
+        In two_way mode, sends If-Match so concurrent remote modifications are restored rather than lost.
+        Returns True if the remote deletion succeeded cleanly, False if aborted due to HTTP 412.
+        """
+        if_match = (
+            stored.remote_etag
+            if self.config.allows_remote_to_local and stored.remote_etag
+            else None
+        )
+        try:
+            if if_match:
+                self.client.delete(rel_path, if_match=if_match)
+            else:
+                self.client.delete(rel_path)
+        except requests.HTTPError as exc:
+            if (
+                not self.config.allows_remote_to_local
+                or exc.response is None
+                or exc.response.status_code != 412
+            ):
+                raise
+            self._batch_had_precondition_failure = True
+            self._invalidate_ancestor_dir_etags(rel_path)
+            logger.warning(
+                "Remote path %s changed concurrently (HTTP 412 Precondition Failed); "
+                "aborting local deletion push and restoring remote state.",
+                rel_path,
+            )
+            remote_item = self.client.propfind_depth0(rel_path)
+            if remote_item is None:
+                self.state.remove_subtree(rel_path)
+                return False
+            if remote_item.is_dir:
+                self._sync_remote_directory(rel_path)
+            else:
+                if stored.is_dir:
+                    self._download_remote_file(remote_item, local_target)
+                    downloaded_entry = self.state.get(rel_path)
+                    self.state.remove_subtree(rel_path)
+                    if downloaded_entry is not None:
+                        self.state.upsert(
+                            downloaded_entry.rel_path,
+                            is_dir=False,
+                            remote_etag=downloaded_entry.remote_etag,
+                            remote_file_id=downloaded_entry.remote_file_id,
+                            local_mtime=downloaded_entry.local_mtime,
+                            local_size=downloaded_entry.local_size,
+                        )
+                else:
+                    self._download_remote_file(remote_item, local_target)
+            return False
+
+        self.state.remove_subtree(rel_path)
+        self.stats.local_deletes_pushed_remotely += 1
+        logger.info("Deleted remote path (%s): %s", reason, rel_path)
+        return True
+
+    def _upload_local_file(
+        self,
+        rel_path: str,
+        local_file: Path,
+        *,
+        expected_etag: str | None = None,
+        is_new_file: bool = False,
+        force_overwrite: bool = False,
+    ) -> bool:
+        """
+        Uploads a local file. In two_way mode (unless force_overwrite=True), uses WebDAV
+        If-Match / If-None-Match conditional headers to prevent overwriting concurrent remote edits.
+        Returns True if uploaded cleanly without a 412 conflict, False if a 412 conflict was handled.
+        """
+        stat = local_file.stat()
+        if_match: str | None = None
+        if_none_match: str | None = None
+        if self.config.allows_remote_to_local and not force_overwrite:
+            if expected_etag:
+                if_match = expected_etag
+            elif is_new_file:
+                if_none_match = "*"
+
+        try:
+            if if_match or if_none_match:
+                etag = self.client.upload_file(
+                    rel_path,
+                    local_file,
+                    if_match=if_match,
+                    if_none_match=if_none_match,
+                )
+            else:
+                etag = self.client.upload_file(rel_path, local_file)
+        except requests.HTTPError as exc:
+            if (
+                not self.config.allows_remote_to_local
+                or force_overwrite
+                or exc.response is None
+                or exc.response.status_code != 412
+            ):
+                raise
+            self._batch_had_precondition_failure = True
+            self._invalidate_ancestor_dir_etags(rel_path)
+            self._handle_upload_precondition_failed(rel_path, local_file)
+            return False
+
         self.state.upsert(
             rel_path,
             is_dir=False,
@@ -732,6 +1145,7 @@ class SyncEngine:
             self._remote_walk_uploaded_parents.add(StateDB.parent_of(rel_path) or "/")
         self.stats.files_uploaded += 1
         logger.info("Uploaded local file: %s (%d bytes)", rel_path, stat.st_size)
+        return True
 
     def _refresh_ancestor_etags(self, start_dirs: set[str]) -> None:
         """
