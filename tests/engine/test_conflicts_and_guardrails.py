@@ -5,6 +5,7 @@ import hashlib
 import os
 import shutil
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import requests
