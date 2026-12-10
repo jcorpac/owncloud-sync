@@ -3,108 +3,150 @@ from __future__ import annotations
 import email.utils
 import json
 import logging
-import tempfile
 import threading
 import time
 import unittest
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import requests
 
-from owncloud_sync.config import SyncConfig
-from owncloud_sync.engine import SyncEngine
 from owncloud_sync.main import SyncDaemon
-from owncloud_sync.push_listener import ServerPushListener, WebhookAndHealthServer
-from owncloud_sync.state import StateDB
+from owncloud_sync.push_listener import WebhookAndHealthServer
 from owncloud_sync.watcher import LocalSyncWatcher
-from owncloud_sync.webdav import ServerCapabilities
-from _helpers import urlopen_local
-from test_sync_engine import FakeOwnCloudWebDAVClient
+from tests._fixtures import DaemonResilienceTestCase, SyncEngineTestCase, WatcherBackoffTestCase
+from tests._helpers import urlopen_local
 
 
-class WatcherBackoffAndDaemonAdversarialTest(unittest.TestCase):
-    """Independent adversarial tests for watcher retry/backoff, daemon coordination, credentials, and zero-churn invariants."""
-
-    def setUp(self) -> None:
-        self.tmp_dir = tempfile.TemporaryDirectory()
-        base = Path(self.tmp_dir.name)
-        self.local_dir = base / "nas_sync"
-        self.state_db_path = base / "state" / "state.db"
-
-        self.config = SyncConfig(
-            owncloud_url="https://owncloud.example.com",
-            username="nasuser",
-            password="ultra_secret_password_999",
-            local_dir=self.local_dir,
-            state_db_path=self.state_db_path,
-            webhook_host="127.0.0.1",
-            webhook_port=0,
-            webhook_secret="ultra_secret_webhook_888",
-            root_check_interval_sec=0.02,
+class BackoffAndRetriesDaemonResilienceTest(DaemonResilienceTestCase):
+    def test_watcher_exponential_backoff_and_warning_deduplication_on_503(self) -> None:
+        """Consecutive 503 failures back off exponentially, log only one WARNING until recovery, and reset after recovery."""
+        self.engine.sync_from_remote()
+        watcher = LocalSyncWatcher(
+            self.engine,
+            debounce_sec=0.02,
+            retry_initial_backoff_sec=0.1,
+            retry_max_backoff_sec=0.4,
         )
-        self.state = StateDB(self.state_db_path)
-        self.client = FakeOwnCloudWebDAVClient(self.config)
-        self.engine = SyncEngine(self.config, self.state, self.client)
 
-        self.client.server_put_file("/Engineering/Backend/api.py", b"print('v1')")
-        self.client.server_put_file("/Finance/Reports/annual.xlsx", b"numbers-v1")
+        target_file = self.local_dir / "Finance" / "backoff_503.txt"
+        target_file.write_bytes(b"phase-1")
+        err_503 = self._make_http_error(503, "Service Unavailable")
+        orig_sync_local = self.engine.sync_local_paths
+        attempt_times: list[float] = []
+        fail_remaining = 3
 
-    def tearDown(self) -> None:
-        self.state.close()
-        self.tmp_dir.cleanup()
+        def controlled_sync(rel_paths: set[str] | list[str]) -> int:
+            nonlocal fail_remaining
+            attempt_times.append(time.monotonic())
+            if fail_remaining > 0:
+                fail_remaining -= 1
+                raise err_503
+            return orig_sync_local(rel_paths)
 
-    @staticmethod
-    def _make_http_error(
-        status_code: int,
-        reason: str = "",
-        url: str = "https://nasuser:ultra_secret_password_999@owncloud.example.com/dav/spaces/11111111-secret-space/file.txt",
-        retry_after: str | None = None,
-        headers_key: str = "Retry-After",
-        message: str | None = None,
-        attach_response: bool = True,
-    ) -> requests.HTTPError:
-        resp = None
-        if attach_response:
-            resp = requests.Response()
-            resp.status_code = status_code
-            resp.reason = reason
-            resp.url = url
-            if retry_after is not None:
-                resp.headers[headers_key] = retry_after
-        msg = message if message is not None else f"{status_code} Server Error: {reason} for url: {url}"
-        return requests.HTTPError(msg, response=resp)
+        fake_observer = MagicMock()
+        with (
+            patch("owncloud_sync.watcher.Observer", return_value=fake_observer),
+            patch.object(self.engine, "sync_local_paths", side_effect=controlled_sync),
+        ):
+            watcher.start()
+            try:
+                with self.assertLogs("owncloud_sync.watcher", level="DEBUG") as phase1_logs:
+                    watcher.record_fs_path(target_file)
+                    deadline = time.monotonic() + 5.0
+                    while "/Finance/backoff_503.txt" not in self.client.nodes and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    # Wait briefly for _record_retry_success to emit recovery log
+                    time.sleep(0.05)
 
-    def _new_daemon(self, db_name: str, *, url: str | None = None, sync_direction: str = "two_way") -> SyncDaemon:
-        cfg = SyncConfig(
-            owncloud_url=url or self.config.owncloud_url,
-            username=self.config.username,
-            password=self.config.password,
-            local_dir=self.local_dir,
-            state_db_path=self.local_dir.parent / db_name / "state.db",
-            sync_direction=sync_direction,
-            webhook_host="127.0.0.1",
-            webhook_port=0,
-            webhook_secret=self.config.webhook_secret,
-            root_check_interval_sec=0.02,
-            local_debounce_sec=0.02,
-        )
-        daemon = SyncDaemon(cfg)
-        daemon.client = self.client
-        daemon.engine = SyncEngine(cfg, daemon.state, self.client)
-        daemon.watcher = LocalSyncWatcher(
-            daemon.engine,
-            debounce_sec=cfg.local_debounce_sec,
-            error_formatter=daemon._format_network_error,
+                self.assertIn("/Finance/backoff_503.txt", self.client.nodes)
+                self.assertEqual(len(attempt_times), 4)
+                gap1 = attempt_times[1] - attempt_times[0]
+                gap2 = attempt_times[2] - attempt_times[1]
+                gap3 = attempt_times[3] - attempt_times[2]
+                self.assertGreaterEqual(gap1, 0.07)
+                self.assertGreaterEqual(gap2, 0.15)
+                self.assertGreaterEqual(gap3, 0.30)
+                self.assertGreater(gap2, gap1)
+                self.assertGreater(gap3, gap2)
+
+                p1_warnings = [r for r in phase1_logs.records if r.levelno == logging.WARNING]
+                p1_debugs = [
+                    r for r in phase1_logs.records
+                    if r.levelno == logging.DEBUG and "Still unable to push local changes" in r.getMessage()
+                ]
+                p1_infos = [r.getMessage() for r in phase1_logs.records if r.levelno == logging.INFO]
+                self.assertEqual(len(p1_warnings), 1)
+                self.assertEqual(len(p1_debugs), 2)
+                self.assertIn("Local change push recovered; ownCloud server is reachable again.", p1_infos)
+
+                # Phase 2: after recovery, backoff and warning state reset for subsequent failures
+                attempt_times.clear()
+                fail_remaining = 1
+                second_file = self.local_dir / "Finance" / "backoff_503_second.txt"
+                second_file.write_bytes(b"phase-2")
+                with self.assertLogs("owncloud_sync.watcher", level="DEBUG") as phase2_logs:
+                    watcher.record_fs_path(second_file)
+                    deadline = time.monotonic() + 3.0
+                    while "/Finance/backoff_503_second.txt" not in self.client.nodes and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    time.sleep(0.05)
+
+                self.assertIn("/Finance/backoff_503_second.txt", self.client.nodes)
+                self.assertEqual(len(attempt_times), 2)
+                self.assertLess(attempt_times[1] - attempt_times[0], 0.30)
+                p2_warnings = [r for r in phase2_logs.records if r.levelno == logging.WARNING]
+                p2_infos = [r.getMessage() for r in phase2_logs.records if r.levelno == logging.INFO]
+                self.assertEqual(len(p2_warnings), 1)
+                self.assertIn("Local change push recovered; ownCloud server is reachable again.", p2_infos)
+            finally:
+                watcher.stop()
+
+    def test_watcher_respects_http_503_retry_after_header(self) -> None:
+        """HTTP 503 with Retry-After header delays the next attempt at least as long as Retry-After."""
+        self.engine.sync_from_remote()
+        watcher = LocalSyncWatcher(
+            self.engine,
+            debounce_sec=0.02,
             retry_initial_backoff_sec=0.05,
-            retry_max_backoff_sec=0.2,
+            retry_max_backoff_sec=1.0,
         )
-        return daemon
 
-    # =========================================================================
-    # 1. Bug-Exposing Adversarial Tests
-    # =========================================================================
+        target_file = self.local_dir / "Finance" / "retry_after.txt"
+        target_file.write_bytes(b"retry-after-content")
+        err_503 = self._make_http_error(503, "Service Unavailable")
+        assert err_503.response is not None
+        err_503.response.headers["Retry-After"] = "0.3"
 
+        orig_sync_local = self.engine.sync_local_paths
+        attempt_times: list[float] = []
+
+        def fail_once_with_retry_after(rel_paths: set[str] | list[str]) -> int:
+            attempt_times.append(time.monotonic())
+            if len(attempt_times) == 1:
+                raise err_503
+            return orig_sync_local(rel_paths)
+
+        fake_observer = MagicMock()
+        with (
+            self.assertLogs("owncloud_sync.watcher", level="INFO"),
+            patch("owncloud_sync.watcher.Observer", return_value=fake_observer),
+            patch.object(self.engine, "sync_local_paths", side_effect=fail_once_with_retry_after),
+        ):
+            watcher.start()
+            try:
+                watcher.record_fs_path(target_file)
+                deadline = time.monotonic() + 3.0
+                while "/Finance/retry_after.txt" not in self.client.nodes and time.monotonic() < deadline:
+                    time.sleep(0.02)
+            finally:
+                watcher.stop()
+
+        self.assertIn("/Finance/retry_after.txt", self.client.nodes)
+        self.assertEqual(len(attempt_times), 2)
+        self.assertGreaterEqual(attempt_times[1] - attempt_times[0], 0.25)
+
+
+class BackoffAndRetriesWatcherBackoffTest(WatcherBackoffTestCase):
     def test_bug_watcher_backoff_overflow_after_1024_consecutive_failures(self) -> None:
         """
         BUG EXPOSURE (watcher.py:287): `_record_retry_failure` computes
@@ -293,36 +335,6 @@ class WatcherBackoffAndDaemonAdversarialTest(unittest.TestCase):
             0.5,
             f"Overflow notify_remote_reconnected() stalled for {elapsed_after_wake:.2f}s due to reset _overflow_last_seen!",
         )
-
-    def test_bug_sync_daemon_format_http_error_misidentifies_port_443_as_http_443(self) -> None:
-        """
-        BUG EXPOSURE (main.py:88): `_format_http_error` fallback regex
-        `r"\\b(?:HTTP[/\\s]+)?([45]\\d{2})\\b"` matches `443` inside `port=443` in
-        connection-pool error messages when `response is None`, misreporting HTTP 443
-        instead of the actual status code (e.g. 503) or a generic HTTP error.
-        """
-        daemon = self._new_daemon("port_443_regex_bug_state")
-        try:
-            err_with_port_and_503 = requests.HTTPError(
-                "HTTPSConnectionPool(host='owncloud.example.com', port=443): HTTP 503 Bad gateway",
-                response=None,
-            )
-            msg = daemon._format_network_error(err_with_port_and_503)
-            self.assertNotIn("HTTP 443", msg, f"port=443 was misparsed as HTTP 443: {msg}")
-            self.assertIn("HTTP 503", msg)
-
-            err_only_port = requests.HTTPError(
-                "HTTPSConnectionPool(host='owncloud.example.com', port=443): unexpected EOF",
-                response=None,
-            )
-            msg_only_port = daemon._format_network_error(err_only_port)
-            self.assertNotIn("HTTP 443", msg_only_port, f"port=443 was misparsed as HTTP 443: {msg_only_port}")
-        finally:
-            daemon.state.close()
-
-    # =========================================================================
-    # 2. Retry-After Parsing, Overflow Backoff, & Error Handling Edge Cases
-    # =========================================================================
 
     def test_parse_retry_after_http_date_case_insensitive_cap_and_invalid_inputs(self) -> None:
         """Verify _parse_retry_after across HTTP-dates, case-insensitive headers, extreme values, and capping."""
@@ -613,183 +625,6 @@ class WatcherBackoffAndDaemonAdversarialTest(unittest.TestCase):
         self.assertEqual(errors_seen, [runtime_err])
         self.assertIsNotNone(err_logs.records[0].exc_info)
 
-    # =========================================================================
-    # 3. End-to-End SyncDaemon + Live Watcher Outage & Zero-Churn Integration
-    # =========================================================================
-
-    def test_end_to_end_daemon_and_live_watcher_outage_reconnect_and_zero_churn(self) -> None:
-        """
-        Full integration of SyncDaemon + live LocalSyncWatcher thread + SyncEngine:
-        1. Initial sync succeeds.
-        2. Remote goes down (HTTP 503): local file creation, empty nested dir creation,
-           and local deletion happen during outage. Both watcher and daemon detect 503
-           without leaking credentials/space IDs or spamming warnings.
-        3. Remote recovers: SyncDaemon reconnects -> notify_remote_reconnected() wakes watcher ->
-           watcher pushes PUT, MKCOL, DELETE and refreshes ancestor ETags up to '/'.
-        4. Next remote check runs 1 Depth:0 PROPFIND and 0 Depth:1 PROPFINDs (zero-churn invariant).
-        """
-        daemon = self._new_daemon("e2e_daemon_live_watcher_state")
-        server_down = False
-        err_503 = self._make_http_error(503, "Service Unavailable")
-
-        orig_d0 = self.client.propfind_depth0
-        orig_upload = self.client.upload_file
-        orig_mkcol = self.client.mkcol
-        orig_delete = self.client.delete
-
-        def gated_d0(rel_path: str = "/"):
-            if server_down:
-                raise err_503
-            return orig_d0(rel_path)
-
-        def gated_upload(rel_path: str, local_source: Path, **kwargs) -> str:
-            if server_down:
-                raise err_503
-            return orig_upload(rel_path, local_source, **kwargs)
-
-        def gated_mkcol(rel_path: str) -> str:
-            if server_down:
-                raise err_503
-            return orig_mkcol(rel_path)
-
-        def gated_delete(rel_path: str, **kwargs) -> None:
-            if server_down:
-                raise err_503
-            return orig_delete(rel_path, **kwargs)
-
-        fake_observer = MagicMock()
-        fake_caps = ServerCapabilities(server_product="oCIS", version_string="5.0")
-
-        with (
-            self.assertLogs("owncloud_sync", level="INFO") as all_logs,
-            patch.object(self.client, "discover_endpoints", return_value=fake_caps),
-            patch.object(self.client, "propfind_depth0", side_effect=gated_d0),
-            patch.object(self.client, "upload_file", side_effect=gated_upload),
-            patch.object(self.client, "mkcol", side_effect=gated_mkcol),
-            patch.object(self.client, "delete", side_effect=gated_delete),
-            patch("owncloud_sync.watcher.Observer", return_value=fake_observer),
-            patch.object(ServerPushListener, "start"),
-            patch.object(ServerPushListener, "stop"),
-        ):
-            daemon_thread = threading.Thread(target=daemon.run, daemon=True)
-            daemon_thread.start()
-            try:
-                # 1. Wait for initial sync to finish
-                deadline = time.monotonic() + 3.0
-                while daemon.engine.stats.root_etag_checks < 1 and time.monotonic() < deadline:
-                    time.sleep(0.02)
-                self.assertTrue((self.local_dir / "Engineering" / "Backend" / "api.py").is_file())
-
-                # 2. Simulate outage
-                server_down = True
-                deadline = time.monotonic() + 3.0
-                while daemon._remote_connected and time.monotonic() < deadline:
-                    time.sleep(0.02)
-                self.assertFalse(daemon._remote_connected)
-
-                # Local operations during outage (expire initial download echo-suppression first)
-                daemon.engine._suppressed_paths.clear()
-                new_file = self.local_dir / "Finance" / "outage_doc.txt"
-                new_file.write_bytes(b"created-during-outage")
-                empty_dir = self.local_dir / "Engineering" / "NewEmptyDir"
-                empty_dir.mkdir(parents=True, exist_ok=True)
-                deleted_file = self.local_dir / "Engineering" / "Backend" / "api.py"
-                deleted_file.unlink()
-
-                daemon.watcher.record_fs_path(new_file)
-                daemon.watcher.record_fs_path(empty_dir)
-                daemon.watcher.record_fs_path(deleted_file)
-                time.sleep(0.12)
-
-                # Nothing pushed while server is down
-                self.assertNotIn("/Finance/outage_doc.txt", self.client.nodes)
-                self.assertNotIn("/Engineering/NewEmptyDir", self.client.nodes)
-                self.assertIn("/Engineering/Backend/api.py", self.client.nodes)
-
-                # 3. Restore server
-                server_down = False
-                daemon.trigger_remote_check("test_recover")
-
-                deadline = time.monotonic() + 4.0
-                while (
-                    (
-                        "/Finance/outage_doc.txt" not in self.client.nodes
-                        or "/Engineering/NewEmptyDir" not in self.client.nodes
-                        or "/Engineering/Backend/api.py" in self.client.nodes
-                    )
-                    and time.monotonic() < deadline
-                ):
-                    time.sleep(0.02)
-
-                self.assertIn("/Finance/outage_doc.txt", self.client.nodes)
-                self.assertIn("/Engineering/NewEmptyDir", self.client.nodes)
-                self.assertNotIn("/Engineering/Backend/api.py", self.client.nodes)
-            finally:
-                daemon.stop()
-                daemon_thread.join(timeout=3.0)
-
-        # 4. Zero-churn check after daemon/watcher recovery
-        reopen_state = StateDB(daemon.config.state_db_path)
-        try:
-            verify_engine = SyncEngine(daemon.config, reopen_state, self.client)
-            before_d0 = self.client.depth0_requests
-            before_d1 = self.client.depth1_requests
-            self.assertFalse(verify_engine.sync_from_remote())
-            self.assertEqual(self.client.depth0_requests, before_d0 + 1)
-            self.assertEqual(self.client.depth1_requests, before_d1)
-        finally:
-            reopen_state.close()
-
-        log_text = "\n".join(r.getMessage() for r in all_logs.records)
-        self.assertNotIn("ultra_secret_password_999", log_text)
-        self.assertNotIn("ultra_secret_webhook_888", log_text)
-        self.assertNotIn("11111111-secret-space", log_text)
-
-    def test_upload_only_daemon_disconnect_reconnect_coordinates_watcher_with_zero_gets(self) -> None:
-        """In upload_only mode, SyncDaemon still coordinates watcher disconnect/reconnect with 0 GETs & 0 Depth:1 scans."""
-        daemon = self._new_daemon(
-            "upload_only_coord_state",
-            sync_direction="upload_only",
-        )
-        err_503 = self._make_http_error(503, "Service Unavailable")
-        calls = 0
-
-        def controlled_d0(rel_path: str = "/"):
-            nonlocal calls
-            calls += 1
-            if calls in (2, 3):
-                raise err_503
-            return FakeOwnCloudWebDAVClient.propfind_depth0(self.client, rel_path)
-
-        fake_observer = MagicMock()
-        fake_caps = ServerCapabilities(server_product="oCIS", version_string="5.0")
-        with (
-            self.assertLogs("owncloud_sync.main", level="INFO"),
-            patch.object(self.client, "discover_endpoints", return_value=fake_caps),
-            patch.object(self.client, "propfind_depth0", side_effect=controlled_d0),
-            patch("owncloud_sync.watcher.Observer", return_value=fake_observer),
-            patch.object(daemon.watcher, "notify_remote_disconnected", wraps=daemon.watcher.notify_remote_disconnected) as mock_disc,
-            patch.object(daemon.watcher, "notify_remote_reconnected", wraps=daemon.watcher.notify_remote_reconnected) as mock_reconn,
-        ):
-            t = threading.Thread(target=daemon.run, daemon=True)
-            t.start()
-            try:
-                deadline = time.monotonic() + 3.0
-                while mock_reconn.call_count < 1 and time.monotonic() < deadline:
-                    time.sleep(0.02)
-            finally:
-                daemon.stop()
-                t.join(timeout=3.0)
-
-        self.assertEqual(mock_disc.call_count, 1)
-        self.assertEqual(mock_reconn.call_count, 1)
-        self.assertEqual(self.client.get_requests, 0)
-        self.assertEqual(self.client.depth1_requests, 0)
-
-    # =========================================================================
-    # 4. Credentials & Secret Hygiene Audits
-    # =========================================================================
-
     def test_credentials_not_leaked_in_watcher_sanitizer_daemon_formatter_or_stats(self) -> None:
         """Neither LocalSyncWatcher._sanitize_request_error nor SyncDaemon._format_network_error nor /stats leak secrets."""
         daemon = self._new_daemon(
@@ -837,6 +672,30 @@ class WatcherBackoffAndDaemonAdversarialTest(unittest.TestCase):
                 server.stop()
         finally:
             daemon.state.close()
+
+
+class BackoffAndRetriesEngineTest(SyncEngineTestCase):
+    def test_extract_safe_host_and_watcher_sanitizer_handle_ipv6_invalid_brackets_and_wss(self) -> None:
+        # Valid IPv6 with port & credentials
+        self.assertEqual(
+            SyncDaemon._extract_safe_host("https://alice:SECRET@[2001:db8::1]:8443/dav/files/alice"),
+            "[2001:db8::1]:8443",
+        )
+        # Malformed IPv6 brackets (urlparse raises ValueError)
+        bad_ipv6 = SyncDaemon._sanitize_error_text(
+            "Connect error to https://alice:SECRET_IPV6@[bad::ipv6/dav?token=abc"
+        )
+        self.assertNotIn("SECRET_IPV6", bad_ipv6)
+        self.assertNotIn("token=abc", bad_ipv6)
+
+        # Watcher sanitizer also handles uppercase HTTPS:// and wss://
+        watcher_sanitized = LocalSyncWatcher._sanitize_request_error(
+            RuntimeError(
+                "Proxy fail HTTPS://alice:SECRET_1@host.example/dav and WSS://bob:SECRET_2@host.example/push"
+            )
+        )
+        self.assertNotIn("SECRET_1", watcher_sanitized)
+        self.assertNotIn("SECRET_2", watcher_sanitized)
 
 
 if __name__ == "__main__":

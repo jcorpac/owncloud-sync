@@ -2,96 +2,415 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
-import json
 import os
 import shutil
-import sqlite3
-import tempfile
-import time
 import unittest
-import zlib
-from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import requests
 
-from _helpers import urlopen_local
 from owncloud_sync.config import SyncConfig
 from owncloud_sync.engine import SyncEngine
-from owncloud_sync.main import SyncDaemon
-from owncloud_sync.push_listener import ServerPushListener, WebhookAndHealthServer
 from owncloud_sync.state import StateDB
-from owncloud_sync.watcher import LocalSyncWatcher
-from owncloud_sync.webdav import (
-    OwnCloudWebDAVClient,
-    ServerCapabilities,
-    WebDAVProtocolError,
-)
-from test_sync_engine import FakeOwnCloudWebDAVClient
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+from owncloud_sync.webdav import WebDAVProtocolError
+from tests._fakes import FakeOwnCloudWebDAVClient
+from tests._fixtures import DaemonResilienceTestCase, SeededEngineTestCase, SyncEngineTestCase
 
 
-def _make_mock_response(
-    status_code: int = 207,
-    text: str = "",
-    *,
-    headers: dict[str, str] | None = None,
-    chunks: list[bytes] | None = None,
-) -> MagicMock:
-    resp = MagicMock()
-    resp.status_code = status_code
-    resp.text = text
-    resp.headers = dict(headers or {})
-    if status_code >= 400:
-        err_resp = requests.Response()
-        err_resp.status_code = status_code
-        err_resp.reason = "Error"
-        resp.raise_for_status.side_effect = requests.HTTPError(
-            f"{status_code} Error", response=err_resp
+class ConflictsAndGuardrailsSeededTest(SeededEngineTestCase):
+    def test_conflict_keep_both_preserves_local_and_remote(self) -> None:
+        self.engine.sync_from_remote()
+
+        # Modify file both remotely and locally before next sync
+        self.client.server_put_file("/Finance/Reports/annual.xlsx", b"remote-version")
+        local_xlsx = self.local_dir / "Finance" / "Reports" / "annual.xlsx"
+        local_xlsx.write_bytes(b"local-nas-version-with-extra-bytes")
+
+        self.engine.sync_from_remote()
+
+        self.assertEqual(self.engine.stats.conflicts_resolved, 1)
+        self.assertEqual(local_xlsx.read_bytes(), b"remote-version")
+        conflict_files = list((self.local_dir / "Finance" / "Reports").glob("annual (conflict *).xlsx"))
+        self.assertEqual(len(conflict_files), 1)
+        self.assertEqual(conflict_files[0].read_bytes(), b"local-nas-version-with-extra-bytes")
+
+    def test_zero_churn_after_conflict_keep_both_upload(self) -> None:
+        """
+        After resolving a conflict with keep_both (which uploads a conflict copy during
+        sync_from_remote), ancestor ETags in state.db must reflect the post-upload ETags
+        so the very next sync_from_remote() performs 0 Depth:1 scans.
+        """
+        self.engine.sync_from_remote()
+
+        # Trigger simultaneous remote and local edits
+        self.client.server_put_file("/Finance/Reports/annual.xlsx", b"remote-v2")
+        local_xlsx = self.local_dir / "Finance" / "Reports" / "annual.xlsx"
+        local_xlsx.write_bytes(b"local-v2-modified")
+
+        self.engine.sync_from_remote()
+        self.assertEqual(self.engine.stats.conflicts_resolved, 1)
+
+        # Next remote check must NOT re-scan the tree!
+        before_depth1 = self.client.depth1_requests
+        changed = self.engine.sync_from_remote()
+        self.assertFalse(
+            changed,
+            "Root ETag was not refreshed after conflict upload during sync_from_remote()!",
         )
-    else:
-        resp.raise_for_status.return_value = None
-    if chunks is not None:
-        resp.iter_content.return_value = iter(chunks)
-    resp.__enter__.return_value = resp
-    resp.__exit__.return_value = False
-    return resp
+        self.assertEqual(self.client.depth1_requests, before_depth1)
+
+    def test_zero_churn_after_conflict_local_wins_upload(self) -> None:
+        """
+        When conflict_policy='local_wins', uploading the local winner during sync_from_remote()
+        must refresh ancestor ETags so the subsequent sync_from_remote() performs 0 Depth:1 scans.
+        """
+        self.config.conflict_policy = "local_wins"
+        self.engine.sync_from_remote()
+
+        self.client.server_put_file("/Finance/Reports/annual.xlsx", b"remote-v2")
+        local_xlsx = self.local_dir / "Finance" / "Reports" / "annual.xlsx"
+        local_xlsx.write_bytes(b"local-wins-content")
+
+        self.engine.sync_from_remote()
+        self.assertEqual(self.engine.stats.conflicts_resolved, 1)
+        self.assertEqual(self.client.nodes["/Finance/Reports/annual.xlsx"].content, b"local-wins-content")
+
+        before_depth1 = self.client.depth1_requests
+        changed = self.engine.sync_from_remote()
+        self.assertFalse(
+            changed,
+            "Root ETag was not refreshed after local_wins upload during sync_from_remote()!",
+        )
+        self.assertEqual(self.client.depth1_requests, before_depth1)
+
+    def test_reconnect_non_empty_folder_links_identical_files_and_handles_conflicts_and_extras(self) -> None:
+        """
+        Verify reconnecting a fresh StateDB to a non-empty, previously synced local folder:
+        1. Identical content with drifted mtime (/Engineering/Backend/api.py) is linked via
+           remote checksum without downloading or uploading, and its local mtime is normalized.
+        2. Same size + same mtime but DIFFERENT content (/Engineering/Frontend/app.ts) is
+           detected via checksum mismatch and resolved as a conflict (preserving both copies).
+        3. Identical content + identical mtime (/Finance/Reports/annual.xlsx) is linked without
+           downloading or uploading.
+        4. Remote-only file (/Marketing/2026/Q4/deck.pptx) is downloaded.
+        5. Local-only file (/LocalOnly/notes.txt) is uploaded during reconcile_local_untracked().
+        6. Leftover desktop client journals (.sync_*.db*) are ignored and never uploaded.
+        7. Subsequent sync_from_remote() performs 1 Depth:0 check and 0 Depth:1 scans.
+        """
+        # 1. Pre-populate /Engineering/Backend/api.py with identical content but drifted mtime (+3600s)
+        api_local = self.local_dir / "Engineering" / "Backend" / "api.py"
+        api_local.parent.mkdir(parents=True, exist_ok=True)
+        api_local.write_bytes(b"print('v1')")
+        remote_api_mtime = self.client.nodes["/Engineering/Backend/api.py"].mtime
+        os.utime(api_local, (remote_api_mtime + 3600.0, remote_api_mtime + 3600.0))
+
+        # 2. Pre-populate /Engineering/Frontend/app.ts with SAME size (17B) & SAME mtime, but DIFFERENT content
+        app_local = self.local_dir / "Engineering" / "Frontend" / "app.ts"
+        app_local.parent.mkdir(parents=True, exist_ok=True)
+        app_local.write_bytes(b"console.log('v2')")
+        remote_app_mtime = self.client.nodes["/Engineering/Frontend/app.ts"].mtime
+        os.utime(app_local, (remote_app_mtime, remote_app_mtime))
+
+        # 3. Pre-populate /Finance/Reports/annual.xlsx with identical content & identical mtime
+        annual_local = self.local_dir / "Finance" / "Reports" / "annual.xlsx"
+        annual_local.parent.mkdir(parents=True, exist_ok=True)
+        annual_local.write_bytes(b"numbers-v1")
+        remote_annual_mtime = self.client.nodes["/Finance/Reports/annual.xlsx"].mtime
+        os.utime(annual_local, (remote_annual_mtime, remote_annual_mtime))
+
+        # 4. Pre-populate a local-only file (/LocalOnly/notes.txt)
+        notes_local = self.local_dir / "LocalOnly" / "notes.txt"
+        notes_local.parent.mkdir(parents=True, exist_ok=True)
+        notes_local.write_bytes(b"offline local notes")
+
+        # 5. Pre-populate leftover ownCloud desktop client sync journal files (.sync_*.db*)
+        (self.local_dir / ".sync_abcd1234.db").write_bytes(b"sqlite-journal")
+        (self.local_dir / ".sync_abcd1234.db-shm").write_bytes(b"sqlite-shm")
+        (self.local_dir / ".sync_abcd1234.db-wal").write_bytes(b"sqlite-wal")
+
+        # Run initial remote reconciliation followed by untracked local reconciliation
+        self.engine.sync_from_remote()
+        self.engine.reconcile_local_untracked()
+
+        # Verify api.py and annual.xlsx were linked in-place without downloading or uploading
+        self.assertEqual(self.engine.stats.files_linked_existing, 2)
+        self.assertAlmostEqual(api_local.stat().st_mtime, remote_api_mtime, delta=1.0)
+
+        # Verify app.ts checksum mismatch triggered conflict resolution (keep_both)
+        self.assertEqual(self.engine.stats.conflicts_resolved, 1)
+        self.assertEqual(app_local.read_bytes(), b"console.log('v1')")
+        conflict_files = list(app_local.parent.glob("app (conflict *).ts"))
+        self.assertEqual(len(conflict_files), 1)
+        self.assertEqual(conflict_files[0].read_bytes(), b"console.log('v2')")
+
+        # Verify deck.pptx (remote-only) and app.ts (conflict winner) were the only 2 downloads
+        self.assertEqual(self.engine.stats.files_downloaded, 2)
+        self.assertEqual(
+            (self.local_dir / "Marketing" / "2026" / "Q4" / "deck.pptx").read_bytes(),
+            b"slides-v1",
+        )
+
+        # Verify LocalOnly/notes.txt and the conflict copy were uploaded, while .sync_*.db* were ignored
+        self.assertIn("/LocalOnly/notes.txt", self.client.nodes)
+        self.assertEqual(self.client.nodes["/LocalOnly/notes.txt"].content, b"offline local notes")
+        self.assertNotIn("/.sync_abcd1234.db", self.client.nodes)
+        self.assertNotIn("/.sync_abcd1234.db-shm", self.client.nodes)
+        self.assertNotIn("/.sync_abcd1234.db-wal", self.client.nodes)
+
+        # Verify zero-churn invariant on the next remote check
+        before_d0 = self.client.depth0_requests
+        before_d1 = self.client.depth1_requests
+        changed = self.engine.sync_from_remote()
+        self.assertFalse(changed)
+        self.assertEqual(self.client.depth0_requests, before_d0 + 1)
+        self.assertEqual(self.client.depth1_requests, before_d1)
 
 
-class Phase2AdversarialVerificationTest(unittest.TestCase):
-    """Independent adversarial audit and bug-exposure tests for Phase 2 WebDAV guardrails."""
+class ConflictsAndGuardrailsDaemonResilienceTest(DaemonResilienceTestCase):
+    def test_conflict_remote_wins_overwrites_local_and_maintains_zero_churn(self) -> None:
+        """conflict_policy='remote_wins' overwrites local changes without creating conflict copies and preserves zero churn."""
+        self.config.conflict_policy = "remote_wins"
+        self.engine.sync_from_remote()
 
-    def setUp(self) -> None:
-        self.tmp_dir = tempfile.TemporaryDirectory()
-        self.base = Path(self.tmp_dir.name)
-        self.local_dir = self.base / "nas_sync"
-        self.local_dir.mkdir(parents=True, exist_ok=True)
-        self.state_db_path = self.base / "state" / "state.db"
-        self.config = SyncConfig(
-            owncloud_url="https://nasuser:ultra_secret_pw_phase2@owncloud.example.com/dav/spaces/1111-secret-space",
+        self.client.server_put_file("/Finance/Reports/annual.xlsx", b"authoritative-remote")
+        local_xlsx = self.local_dir / "Finance" / "Reports" / "annual.xlsx"
+        local_xlsx.write_bytes(b"discarded-local-edit")
+
+        self.engine.sync_from_remote()
+        self.assertEqual(self.engine.stats.conflicts_resolved, 1)
+        self.assertEqual(local_xlsx.read_bytes(), b"authoritative-remote")
+        self.assertEqual(list((self.local_dir / "Finance" / "Reports").glob("*conflict*")), [])
+
+        before_d1 = self.client.depth1_requests
+        self.assertFalse(self.engine.sync_from_remote())
+        self.assertEqual(self.client.depth1_requests, before_d1)
+
+
+class ConflictsAndGuardrailsEngineTest(SyncEngineTestCase):
+    def test_empty_remote_etag_is_never_treated_as_unchanged(self) -> None:
+        self.client.server_put_file("/Sub/file.txt", b"v1")
+        self.engine.sync_from_remote()
+
+        # Corrupt stored and remote root ETags to empty strings -> must NOT short-circuit
+        self.state.update_etag("/", "")
+        self.client.nodes["/"].etag = ""
+        d1_before = self.client.depth1_requests
+        changed = self.engine.sync_from_remote()
+        self.assertTrue(changed)
+        self.assertGreater(self.client.depth1_requests, d1_before)
+
+    def test_mass_deletion_circuit_breaker_blocks_wipe_and_preserves_state(self) -> None:
+        # Seed 20 files across two directories (10 in /DirA, 10 in /DirB)
+        for i in range(10):
+            self.client.server_put_file(f"/DirA/a{i}.txt", f"a-{i}".encode())
+            self.client.server_put_file(f"/DirB/b{i}.txt", f"b-{i}".encode())
+        self.engine.sync_from_remote()
+        self.assertEqual(self.state.count_entries()[1], 20)
+        root_etag_before = self.state.get("/").remote_etag
+
+        # Delete 5 files in /DirA and 5 files in /DirB = 10/20 (50.0% >= default 50% threshold)
+        for i in range(5):
+            self.client.server_delete(f"/DirA/a{i}.txt")
+            self.client.server_delete(f"/DirB/b{i}.txt")
+
+        with self.assertRaisesRegex(WebDAVProtocolError, "circuit breaker"):
+            self.engine.sync_from_remote()
+
+        # ZERO local files may be deleted, and root ETag must remain unchanged
+        for i in range(10):
+            self.assertTrue((self.local_dir / "DirA" / f"a{i}.txt").is_file())
+            self.assertTrue((self.local_dir / "DirB" / f"b{i}.txt").is_file())
+        self.assertEqual(self.state.get("/").remote_etag, root_etag_before)
+        self.assertEqual(self.state.count_entries()[1], 20)
+
+    def test_mass_deletion_circuit_breaker_counts_nested_subtree_files(self) -> None:
+        for i in range(12):
+            self.client.server_put_file(f"/Photos/img{i}.jpg", f"img-{i}".encode())
+        for i in range(8):
+            self.client.server_put_file(f"/Docs/doc{i}.txt", f"doc-{i}".encode())
+        self.engine.sync_from_remote()
+
+        # Entire /Photos folder disappears (12/20 = 60% >= 50%)
+        self.client.server_delete("/Photos")
+        with self.assertRaisesRegex(WebDAVProtocolError, "circuit breaker"):
+            self.engine.sync_from_remote()
+
+        for i in range(12):
+            self.assertTrue((self.local_dir / "Photos" / f"img{i}.jpg").is_file())
+
+    def test_mass_deletion_circuit_breaker_allows_below_threshold_or_disabled(self) -> None:
+        for i in range(20):
+            self.client.server_put_file(f"/Items/f{i}.txt", f"d-{i}".encode())
+        self.engine.sync_from_remote()
+
+        # Delete 9/20 = 45% < 50% -> allowed cleanly with zero-churn afterward
+        for i in range(9):
+            self.client.server_delete(f"/Items/f{i}.txt")
+        self.assertTrue(self.engine.sync_from_remote())
+        self.assertEqual(self.state.count_entries()[1], 11)
+        d1_before = self.client.depth1_requests
+        self.assertFalse(self.engine.sync_from_remote())
+        self.assertEqual(self.client.depth1_requests, d1_before)
+
+        # Disabling guard (ratio=0.0) allows deleting all remaining files
+        self.config.max_remote_delete_ratio = 0.0
+        self.config.min_tracked_files_for_delete_guard = 5
+        self.client.server_delete("/Items")
+        self.assertTrue(self.engine.sync_from_remote())
+        self.assertEqual(self.state.count_entries()[1], 0)
+
+    def test_two_way_if_match_prevents_lost_update_and_preserves_sibling_changes(self) -> None:
+        self.client.server_put_file("/Docs/shared.txt", b"v1")
+        self.client.server_put_file("/Docs/sibling.txt", b"sib-v1")
+        self.engine.sync_from_remote()
+        self.engine._suppressed_paths.clear()
+
+        # Remote edits BOTH shared.txt and sibling.txt before NAS notices
+        self.client.server_put_file("/Docs/shared.txt", b"remote-v2")
+        self.client.server_put_file("/Docs/sibling.txt", b"sib-remote-v2")
+
+        # NAS edits shared.txt locally and tries to push via inotify
+        local_shared = self.local_dir / "Docs" / "shared.txt"
+        local_shared.write_bytes(b"local-v2-must-not-overwrite-remote")
+        os.utime(local_shared, (time_now := 1700005000.0, time_now))
+
+        self.engine.sync_local_paths(["/Docs/shared.txt"])
+
+        # Remote v2 must NOT have been overwritten; local v2 must be preserved as a conflict copy!
+        self.assertEqual(local_shared.read_bytes(), b"remote-v2")
+        self.assertEqual(self.client.nodes["/Docs/shared.txt"].content, b"remote-v2")
+        conflict_files = [
+            p for p in (self.local_dir / "Docs").iterdir() if "(conflict " in p.name
+        ]
+        self.assertEqual(len(conflict_files), 1)
+        self.assertEqual(conflict_files[0].read_bytes(), b"local-v2-must-not-overwrite-remote")
+        self.assertEqual(self.engine.stats.conflicts_resolved, 1)
+
+        # CRITICAL sibling invariant: next sync_from_remote() MUST still pull /Docs/sibling.txt!
+        self.assertTrue(self.engine.sync_from_remote())
+        self.assertEqual((self.local_dir / "Docs" / "sibling.txt").read_bytes(), b"sib-remote-v2")
+
+    def test_two_way_if_none_match_prevents_overwriting_concurrent_new_remote_file(self) -> None:
+        self.engine.sync_from_remote()
+
+        # Remote creates /New/notes.txt while NAS also creates /New/notes.txt independently
+        self.client.server_put_file("/New/notes.txt", b"remote-brand-new")
+        local_new = self.local_dir / "New" / "notes.txt"
+        local_new.parent.mkdir(parents=True, exist_ok=True)
+        local_new.write_bytes(b"local-brand-new")
+
+        self.engine.sync_local_paths(["/New/notes.txt"])
+
+        self.assertEqual(local_new.read_bytes(), b"remote-brand-new")
+        self.assertEqual(self.client.nodes["/New/notes.txt"].content, b"remote-brand-new")
+        conflict_files = [
+            p for p in (self.local_dir / "New").iterdir() if "(conflict " in p.name
+        ]
+        self.assertEqual(len(conflict_files), 1)
+        self.assertEqual(conflict_files[0].read_bytes(), b"local-brand-new")
+
+    def test_two_way_if_match_on_delete_aborts_and_restores_concurrently_edited_remote_file(self) -> None:
+        self.client.server_put_file("/Work/report.txt", b"v1")
+        self.engine.sync_from_remote()
+        self.engine._suppressed_paths.clear()
+
+        # Remote edits report.txt; NAS deletes report.txt before noticing remote edit
+        self.client.server_put_file("/Work/report.txt", b"remote-important-edit")
+        local_report = self.local_dir / "Work" / "report.txt"
+        local_report.unlink()
+
+        self.engine.sync_local_paths(["/Work/report.txt"])
+
+        # Remote edit must survive AND be restored to NAS!
+        self.assertIn("/Work/report.txt", self.client.nodes)
+        self.assertEqual(self.client.nodes["/Work/report.txt"].content, b"remote-important-edit")
+        self.assertTrue(local_report.is_file())
+        self.assertEqual(local_report.read_bytes(), b"remote-important-edit")
+        self.assertEqual(self.engine.stats.local_deletes_pushed_remotely, 0)
+
+    def test_upload_only_omits_if_match_and_remains_local_authoritative(self) -> None:
+        cfg_ul = SyncConfig(
+            owncloud_url="https://owncloud.example.com",
             username="nasuser",
-            password="ultra_secret_pw_phase2",
-            local_dir=self.local_dir,
-            state_db_path=self.state_db_path,
-            webhook_host="127.0.0.1",
-            webhook_port=0,
-            webhook_secret="ultra_secret_hook_phase2",
-            root_check_interval_sec=0.02,
-            local_debounce_sec=0.02,
+            password="secret",
+            local_dir=self.base / "ul_sync",
+            state_db_path=self.base / "ul_state" / "state.db",
+            sync_direction="upload_only",
         )
-        self.state = StateDB(self.state_db_path)
-        self.client = FakeOwnCloudWebDAVClient(self.config)
-        self.engine = SyncEngine(self.config, self.state, self.client)
+        state_ul = StateDB(cfg_ul.state_db_path)
+        client_ul = FakeOwnCloudWebDAVClient(cfg_ul)
+        engine_ul = SyncEngine(cfg_ul, state_ul, client_ul)
+        try:
+            engine_ul.sync_from_remote()
+            f = cfg_ul.local_dir / "data.txt"
+            f.write_bytes(b"nas-v1")
+            engine_ul.sync_local_paths(["/data.txt"])
 
-    def tearDown(self) -> None:
-        self.client.close()
-        self.state.close()
-        self.tmp_dir.cleanup()
+            # Remote edits data.txt; upload_only must overwrite without 412 conflict
+            client_ul.server_put_file("/data.txt", b"remote-edit")
+            f.write_bytes(b"nas-v2-authoritative")
+            os.utime(f, (1700009000.0, 1700009000.0))
+            engine_ul.sync_local_paths(["/data.txt"])
+            self.assertEqual(client_ul.nodes["/data.txt"].content, b"nas-v2-authoritative")
 
-    # =========================================================================
-    # 1. Bug-Exposing Adversarial Tests
-    # =========================================================================
+            # Remote edits again; upload_only local delete must still delete remotely
+            client_ul.server_put_file("/data.txt", b"remote-edit-2")
+            f.unlink()
+            engine_ul.sync_local_paths(["/data.txt"])
+            self.assertNotIn("/data.txt", client_ul.nodes)
+        finally:
+            client_ul.close()
+            state_ul.close()
+
+    def test_conflict_filename_disambiguates_same_second_collisions_and_unsuppresses_on_upload_error(self) -> None:
+        self.client.server_put_file("/Notes/todo.txt", b"remote-v1")
+        self.engine.sync_from_remote()
+
+        local_todo = self.local_dir / "Notes" / "todo.txt"
+        fixed_now = dt.datetime(2026, 6, 1, 12, 0, 0, tzinfo=dt.timezone.utc)
+
+        with patch("owncloud_sync.engine.dt.datetime") as mock_dt:
+            mock_dt.now.return_value = fixed_now
+
+            # First conflict in same second
+            self.client.server_put_file("/Notes/todo.txt", b"remote-v2")
+            local_todo.write_bytes(b"local-conflict-1")
+            os.utime(local_todo, (1700010000.0, 1700010000.0))
+            self.engine.sync_from_remote()
+
+            # Second conflict in the EXACT same second -> must create "(conflict ... 2)" without overwriting #1!
+            self.client.server_put_file("/Notes/todo.txt", b"remote-v3")
+            local_todo.write_bytes(b"local-conflict-2")
+            os.utime(local_todo, (1700010010.0, 1700010010.0))
+            self.engine.sync_from_remote()
+
+            c1 = self.local_dir / "Notes" / "todo (conflict 20260601-120000).txt"
+            c2 = self.local_dir / "Notes" / "todo (conflict 20260601-120000 2).txt"
+            self.assertTrue(c1.is_file())
+            self.assertTrue(c2.is_file())
+            self.assertEqual(c1.read_bytes(), b"local-conflict-1")
+            self.assertEqual(c2.read_bytes(), b"local-conflict-2")
+
+            # Third conflict where uploading the conflict copy fails with 503 -> must unsuppress c3!
+            self.client.server_put_file("/Notes/todo.txt", b"remote-v4")
+            local_todo.write_bytes(b"local-conflict-3")
+            os.utime(local_todo, (1700010020.0, 1700010020.0))
+            err_resp = requests.Response()
+            err_resp.status_code = 503
+            with patch.object(
+                self.client,
+                "upload_file",
+                side_effect=requests.HTTPError("503", response=err_resp),
+            ):
+                with self.assertRaises(requests.HTTPError):
+                    self.engine.sync_from_remote()
+
+            c3_rel = "/Notes/todo (conflict 20260601-120000 3).txt"
+            self.assertTrue((self.local_dir / "Notes" / "todo (conflict 20260601-120000 3).txt").is_file())
+            self.assertFalse(
+                self.engine.is_local_path_suppressed(c3_rel),
+                "Failed conflict copy upload must clear echo-suppression so watcher/reconcile retries it!",
+            )
 
     def test_bug_upload_conflict_copy_next_idx_ping_pong_overwrites_remote_conflict_copy(self) -> None:
         """
@@ -269,201 +588,6 @@ class Phase2AdversarialVerificationTest(unittest.TestCase):
                 b"remote-other-v2",
             )
 
-    def test_bug_propfind_depth0_accepts_single_response_for_wrong_resource_path(self) -> None:
-        """
-        BUG EXPOSURE (webdav.py:335-336): `propfind_depth0(norm)` falls back to
-        `if len(items) == 1: return items[0]` even when `items[0].rel_path != norm`.
-        If a proxy/server redirects `PROPFIND /Docs/file.txt` to `/` (or returns a
-        different path inside the same WebDAV root), `propfind_depth0()` returns the
-        wrong resource's ETag and `is_dir` flag instead of raising `WebDAVProtocolError`.
-        """
-        cfg = SyncConfig(
-            owncloud_url="https://owncloud.example.com",
-            username="nasuser",
-            password="pw",
-            local_dir=self.local_dir,
-            state_db_path=self.state_db_path,
-        )
-        real_client = OwnCloudWebDAVClient(cfg)
-        try:
-            root_instead_of_file_xml = """<?xml version="1.0"?>
-            <d:multistatus xmlns:d="DAV:">
-              <d:response>
-                <d:href>/remote.php/dav/files/nasuser/</d:href>
-                <d:propstat>
-                  <d:prop>
-                    <d:getetag>"root-etag"</d:getetag>
-                    <d:resourcetype><d:collection/></d:resourcetype>
-                  </d:prop>
-                  <d:status>HTTP/1.1 200 OK</d:status>
-                </d:propstat>
-              </d:response>
-            </d:multistatus>"""
-            with patch.object(
-                real_client.session,
-                "request",
-                return_value=_make_mock_response(207, root_instead_of_file_xml),
-            ):
-                with self.assertRaises(
-                    WebDAVProtocolError,
-                    msg="propfind_depth0('/Docs/file.txt') accepted root '/' instead of rejecting mismatched path!",
-                ):
-                    real_client.propfind_depth0("/Docs/file.txt")
-
-            child_instead_of_root_xml = """<?xml version="1.0"?>
-            <d:multistatus xmlns:d="DAV:">
-              <d:response>
-                <d:href>/remote.php/dav/files/nasuser/wrong.txt</d:href>
-                <d:propstat>
-                  <d:prop>
-                    <d:getetag>"wrong-etag"</d:getetag>
-                    <d:resourcetype/>
-                  </d:prop>
-                  <d:status>HTTP/1.1 200 OK</d:status>
-                </d:propstat>
-              </d:response>
-            </d:multistatus>"""
-            with patch.object(
-                real_client.session,
-                "request",
-                return_value=_make_mock_response(207, child_instead_of_root_xml),
-            ):
-                with self.assertRaises(
-                    WebDAVProtocolError,
-                    msg="propfind_depth0('/') accepted '/wrong.txt' instead of rejecting mismatched path!",
-                ):
-                    real_client.propfind_depth0("/")
-        finally:
-            real_client.close()
-
-    def test_bug_download_file_accepts_non_200_and_empty_etag_shadows_oc_etag(self) -> None:
-        """
-        BUG EXPOSURE (webdav.py:396-397, 496):
-        1. `download_file()` accepts HTTP 206 Partial Content / 204 No Content because
-           `raise_for_status()` only raises on >= 400, allowing partial/empty overwrites.
-        2. `resp.headers.get("ETag", "") or resp.headers.get("OC-ETag", "")` short-circuits
-           when ETag is '""' or whitespace, silently discarding OC-ETag.
-        """
-        cfg = SyncConfig(
-            owncloud_url="https://owncloud.example.com",
-            username="nasuser",
-            password="pw",
-            local_dir=self.local_dir,
-            state_db_path=self.state_db_path,
-        )
-        real_client = OwnCloudWebDAVClient(cfg)
-        target = self.local_dir / "precious.bin"
-        target.write_bytes(b"original-full-file-content")
-        try:
-            # 1a. HTTP 206 Partial Content must be rejected even if Content-Length matches partial chunk
-            with self.subTest(case="http_206_partial_content"):
-                target.write_bytes(b"original-full-file-content")
-                partial_resp = _make_mock_response(
-                    206,
-                    headers={"ETag": '"e-new"', "Content-Length": "5", "Content-Range": "bytes 0-4/26"},
-                    chunks=[b"12345"],
-                )
-                with patch.object(real_client.session, "get", return_value=partial_resp):
-                    with self.assertRaises(
-                        WebDAVProtocolError,
-                        msg="download_file() accepted HTTP 206 Partial Content and truncated local file!",
-                    ):
-                        real_client.download_file(
-                            "/precious.bin",
-                            target,
-                            expected_size=26,
-                            expected_etag="e-old",
-                        )
-                self.assertEqual(target.read_bytes(), b"original-full-file-content")
-
-            # 1b. HTTP 204 No Content must be rejected when expected_size is None
-            with self.subTest(case="http_204_no_content"):
-                target.write_bytes(b"original-full-file-content")
-                no_content_resp = _make_mock_response(204, headers={"ETag": '"e-204"'}, chunks=[])
-                with patch.object(real_client.session, "get", return_value=no_content_resp):
-                    with self.assertRaises(
-                        WebDAVProtocolError,
-                        msg="download_file() accepted HTTP 204 No Content and wiped local file to 0 bytes!",
-                    ):
-                        real_client.download_file("/precious.bin", target)
-                self.assertEqual(target.read_bytes(), b"original-full-file-content")
-
-            # 2a. download_file: ETag='""' must fall back to OC-ETag
-            with self.subTest(case="download_empty_etag_falls_back_to_oc_etag"):
-                oc_etag_get = _make_mock_response(
-                    200,
-                    headers={"ETag": '""', "OC-ETag": '"real-oc-etag-get"', "Content-Length": "4"},
-                    chunks=[b"data"],
-                )
-                with patch.object(real_client.session, "get", return_value=oc_etag_get):
-                    etag, _, _ = real_client.download_file("/precious.bin", target, expected_size=4)
-                self.assertEqual(
-                    etag,
-                    "real-oc-etag-get",
-                    "Empty quoted ETag shadowed OC-ETag in download_file()!",
-                )
-
-            # 2b. upload_file: ETag='  ' must fall back to OC-ETag without extra propfind_depth0
-            with self.subTest(case="upload_whitespace_etag_falls_back_to_oc_etag"):
-                put_resp = _make_mock_response(
-                    201,
-                    headers={"ETag": "   ", "OC-ETag": '"real-oc-etag-put"'},
-                )
-                with (
-                    patch.object(real_client.session, "put", return_value=put_resp),
-                    patch.object(real_client, "propfind_depth0") as mock_d0,
-                ):
-                    put_etag = real_client.upload_file("/precious.bin", target)
-                self.assertEqual(
-                    put_etag,
-                    "real-oc-etag-put",
-                    "Whitespace ETag shadowed OC-ETag in upload_file()!",
-                )
-                mock_d0.assert_not_called()
-        finally:
-            real_client.close()
-
-    def test_bug_propfind_xml_status_regex_matches_200_inside_non_200_reason_phrase(self) -> None:
-        """
-        BUG EXPOSURE (webdav.py:556): `re.search(r"\\s200(?:\\s|$)", status_el.text)`
-        matches `200` anywhere in a non-200 HTTP status line (e.g., `HTTP/1.1 404 Resource 200 Missing`),
-        incorrectly accepting properties from a non-200 `<d:propstat>` block.
-        """
-        cfg = SyncConfig(
-            owncloud_url="https://owncloud.example.com",
-            username="nasuser",
-            password="pw",
-            local_dir=self.local_dir,
-            state_db_path=self.state_db_path,
-        )
-        real_client = OwnCloudWebDAVClient(cfg)
-        try:
-            xml = """<?xml version="1.0"?>
-            <d:multistatus xmlns:d="DAV:">
-              <d:response>
-                <d:href>/remote.php/dav/files/nasuser/ghost.txt</d:href>
-                <d:propstat>
-                  <d:prop><d:getetag>"bogus-404-etag"</d:getetag></d:prop>
-                  <d:status>HTTP/1.1 404 Error 200 Not Found</d:status>
-                </d:propstat>
-              </d:response>
-              <d:response>
-                <d:href>/remote.php/dav/files/nasuser/denied.txt</d:href>
-                <d:propstat>
-                  <d:prop><d:getetag>"bogus-403-etag"</d:getetag></d:prop>
-                  <d:status>HTTP/1.1 403 Policy 200</d:status>
-                </d:propstat>
-              </d:response>
-            </d:multistatus>"""
-            items = real_client._parse_propfind_xml(xml, requested_rel_path="/")
-            self.assertEqual(
-                items,
-                [],
-                f"Non-200 propstats with '200' in reason phrase were falsely accepted as 200 OK: {items}",
-            )
-        finally:
-            real_client.close()
-
     def test_bug_conflict_download_or_dir_sync_failure_leaves_conflict_copy_suppressed_and_stats_missing(
         self,
     ) -> None:
@@ -603,258 +727,6 @@ class Phase2AdversarialVerificationTest(unittest.TestCase):
             "Remote payload was never downloaded because size_known=False defaulted size to 0!",
         )
 
-    def test_bug_conditional_headers_ignore_whitespace_or_empty_quoted_etag(self) -> None:
-        """
-        BUG EXPOSURE (webdav.py:484-487, 519): Passing whitespace or empty-quoted ETag
-        (e.g., 'W/""', '""', '   ') to `upload_file(if_match=...)` or `delete(if_match=...)`
-        emits a malformed `If-Match: ""` header instead of omitting the precondition.
-        """
-        cfg = SyncConfig(
-            owncloud_url="https://owncloud.example.com",
-            username="nasuser",
-            password="pw",
-            local_dir=self.local_dir,
-            state_db_path=self.state_db_path,
-        )
-        real_client = OwnCloudWebDAVClient(cfg)
-        src = self.local_dir / "sample.txt"
-        src.write_bytes(b"hello")
-        try:
-            for bogus_etag in ('""', 'W/""', "   "):
-                put_resp = _make_mock_response(201, headers={"ETag": '"e1"'})
-                with patch.object(real_client.session, "put", return_value=put_resp) as mock_put:
-                    real_client.upload_file("/sample.txt", src, if_match=bogus_etag)
-                sent_headers = mock_put.call_args.kwargs.get("headers") or {}
-                self.assertNotIn(
-                    "If-Match",
-                    sent_headers,
-                    f"upload_file sent malformed If-Match={sent_headers.get('If-Match')!r} for {bogus_etag!r}!",
-                )
-
-                del_resp = _make_mock_response(204)
-                with patch.object(real_client.session, "delete", return_value=del_resp) as mock_del:
-                    real_client.delete("/sample.txt", if_match=bogus_etag)
-                del_headers = mock_del.call_args.kwargs.get("headers") or {}
-                self.assertNotIn(
-                    "If-Match",
-                    del_headers,
-                    f"delete sent malformed If-Match={del_headers.get('If-Match')!r} for {bogus_etag!r}!",
-                )
-        finally:
-            real_client.close()
-
-    # =========================================================================
-    # 2. Protocol & Download Verification Boundary Edge Cases
-    # =========================================================================
-
-    def test_propfind_xml_default_namespace_zero_byte_unknown_size_and_special_chars(self) -> None:
-        cfg = SyncConfig(
-            owncloud_url="https://owncloud.example.com",
-            username="nasuser",
-            password="pw",
-            local_dir=self.local_dir,
-            state_db_path=self.state_db_path,
-        )
-        real_client = OwnCloudWebDAVClient(cfg)
-        try:
-            xml = """<?xml version="1.0" encoding="utf-8"?>
-            <multistatus xmlns="DAV:" xmlns:oc="http://owncloud.org/ns">
-              <response>
-                <href>/remote.php/dav/files/nasuser/</href>
-                <propstat>
-                  <prop>
-                    <getetag>W/"root-v1"</getetag>
-                    <resourcetype><collection/></resourcetype>
-                  </prop>
-                  <status>HTTP/2 200</status>
-                </propstat>
-              </response>
-              <response>
-                <href>/remote.php/dav/files/nasuser/empty.txt</href>
-                <propstat>
-                  <prop>
-                    <getetag>"e-zero"</getetag>
-                    <getcontentlength>0</getcontentlength>
-                    <resourcetype/>
-                  </prop>
-                  <status>HTTP/1.1 200 OK</status>
-                </propstat>
-              </response>
-              <response>
-                <href>/remote.php/dav/files/nasuser/caf%C3%A9%20%231%20%26%202%2B3.txt</href>
-                <propstat>
-                  <prop>
-                    <getetag>"e-special"</getetag>
-                    <getcontentlength>10</getcontentlength>
-                    <oc:checksums><oc:checksum>MD5:aaaa</oc:checksum></oc:checksums>
-                  </prop>
-                  <status>HTTP/1.1 200 OK</status>
-                </propstat>
-                <propstat>
-                  <prop>
-                    <oc:size>12</oc:size>
-                    <oc:checksums><oc:checksum>SHA1:bbbb</oc:checksum></oc:checksums>
-                  </prop>
-                  <status>HTTP/1.1 200 OK</status>
-                </propstat>
-              </response>
-              <response>
-                <href>/remote.php/dav/files/nasuser/nosize.bin</href>
-                <propstat>
-                  <prop>
-                    <getetag>"e-nosize"</getetag>
-                    <resourcetype/>
-                  </prop>
-                  <status>HTTP/1.1 200 OK</status>
-                </propstat>
-              </response>
-              <response>
-                <href>/remote.php/dav/files/nasuser/negsize.bin</href>
-                <propstat>
-                  <prop>
-                    <getetag>"e-neg"</getetag>
-                    <oc:size>-1</oc:size>
-                    <getcontentlength>-42</getcontentlength>
-                    <resourcetype/>
-                  </prop>
-                  <status>HTTP/1.1 200 OK</status>
-                </propstat>
-              </response>
-            </multistatus>"""
-            with patch.object(
-                real_client.session, "request", return_value=_make_mock_response(207, xml)
-            ):
-                target, children = real_client.propfind_depth1("/")
-
-            self.assertEqual(target.rel_path, "/")
-            self.assertTrue(target.is_dir)
-            self.assertEqual(target.etag, "root-v1")
-
-            by_path = {c.rel_path: c for c in children}
-            self.assertIn("/empty.txt", by_path)
-            self.assertTrue(by_path["/empty.txt"].size_known)
-            self.assertEqual(by_path["/empty.txt"].size, 0)
-
-            special = by_path["/café #1 & 2+3.txt"]
-            self.assertTrue(special.size_known)
-            self.assertEqual(special.size, 12)  # oc:size preferred over getcontentlength
-            self.assertIn("MD5:aaaa", special.checksum or "")
-            self.assertIn("SHA1:bbbb", special.checksum or "")
-
-            self.assertFalse(by_path["/nosize.bin"].size_known)
-            self.assertEqual(by_path["/nosize.bin"].size, 0)
-            self.assertFalse(by_path["/negsize.bin"].size_known)
-            self.assertEqual(by_path["/negsize.bin"].size, 0)
-        finally:
-            real_client.close()
-
-    def test_download_file_etag_change_adler32_and_zero_byte_boundaries(self) -> None:
-        cfg = SyncConfig(
-            owncloud_url="https://owncloud.example.com",
-            username="nasuser",
-            password="pw",
-            local_dir=self.local_dir,
-            state_db_path=self.state_db_path,
-        )
-        real_client = OwnCloudWebDAVClient(cfg)
-        target = self.local_dir / "doc.bin"
-        target.write_bytes(b"keep-me-safe")
-        try:
-            # 1. ETag changed between PROPFIND and GET WITH matching uncompressed Content-Length -> succeeds with new ETag
-            new_body = b"brand-new-longer-body-from-concurrent-edit"
-            changed_ok = _make_mock_response(
-                200,
-                headers={"ETag": '"etag-v2"', "Content-Length": str(len(new_body))},
-                chunks=[new_body],
-            )
-            with patch.object(real_client.session, "get", return_value=changed_ok):
-                etag, _, size = real_client.download_file(
-                    "/doc.bin",
-                    target,
-                    expected_size=5,
-                    expected_checksum="SHA1:0000000000000000000000000000000000000000",
-                    expected_etag="etag-v1",
-                )
-            self.assertEqual(etag, "etag-v2")
-            self.assertEqual(size, len(new_body))
-            self.assertEqual(target.read_bytes(), new_body)
-
-            # 2. ETag changed AND chunked (no Content-Length) -> raises and preserves existing file
-            changed_chunked = _make_mock_response(
-                200,
-                headers={"ETag": '"etag-v3"'},
-                chunks=[b"partial-chunked"],
-            )
-            with patch.object(real_client.session, "get", return_value=changed_chunked):
-                with self.assertRaisesRegex(WebDAVProtocolError, "changed during chunked download"):
-                    real_client.download_file("/doc.bin", target, expected_etag="etag-v2")
-            self.assertEqual(target.read_bytes(), new_body)
-
-            # 3. ETag changed AND Content-Encoding: gzip (Content-Length is compressed, not usable) -> raises
-            changed_gzip = _make_mock_response(
-                200,
-                headers={"ETag": '"etag-v3"', "Content-Encoding": "gzip", "Content-Length": "10"},
-                chunks=[b"decompressed-bytes"],
-            )
-            with patch.object(real_client.session, "get", return_value=changed_gzip):
-                with self.assertRaisesRegex(WebDAVProtocolError, "changed during chunked download"):
-                    real_client.download_file("/doc.bin", target, expected_etag="etag-v2")
-            self.assertEqual(target.read_bytes(), new_body)
-
-            # 4. ADLER32 verification (mismatch fails, valid succeeds)
-            adler_payload = b"adler32-test-payload"
-            good_adler = f"{zlib.adler32(adler_payload) & 0xFFFFFFFF:08x}"
-            bad_adler_resp = _make_mock_response(
-                200,
-                headers={"ETag": '"etag-a1"', "Content-Length": str(len(adler_payload))},
-                chunks=[b"corrupt-test-payload"],
-            )
-            with patch.object(real_client.session, "get", return_value=bad_adler_resp):
-                with self.assertRaisesRegex(WebDAVProtocolError, "checksum mismatch"):
-                    real_client.download_file(
-                        "/doc.bin",
-                        target,
-                        expected_size=len(adler_payload),
-                        expected_checksum=f"ADLER32:{good_adler}",
-                    )
-            self.assertEqual(target.read_bytes(), new_body)
-
-            good_adler_resp = _make_mock_response(
-                200,
-                headers={"ETag": '"etag-a2"', "Content-Length": str(len(adler_payload))},
-                chunks=[adler_payload],
-            )
-            with patch.object(real_client.session, "get", return_value=good_adler_resp):
-                real_client.download_file(
-                    "/doc.bin",
-                    target,
-                    expected_size=len(adler_payload),
-                    expected_checksum=f"ADLER32:{good_adler}",
-                )
-            self.assertEqual(target.read_bytes(), adler_payload)
-
-            # 5. Zero-byte file verification
-            zero_ok = _make_mock_response(
-                200, headers={"ETag": '"etag-0"', "Content-Length": "0"}, chunks=[]
-            )
-            with patch.object(real_client.session, "get", return_value=zero_ok):
-                _, _, zsize = real_client.download_file("/doc.bin", target, expected_size=0)
-            self.assertEqual(zsize, 0)
-            self.assertEqual(target.read_bytes(), b"")
-
-            # Non-empty body when expected_size=0 fails
-            zero_bad = _make_mock_response(200, headers={"ETag": '"etag-0"'}, chunks=[b"oops"])
-            with patch.object(real_client.session, "get", return_value=zero_bad):
-                with self.assertRaisesRegex(WebDAVProtocolError, "size mismatch"):
-                    real_client.download_file("/doc.bin", target, expected_size=0)
-            self.assertEqual(target.read_bytes(), b"")
-        finally:
-            real_client.close()
-
-    # =========================================================================
-    # 3. Mass-Deletion Circuit Breaker Boundaries, LIKE Wildcards & Daemon Survival
-    # =========================================================================
-
     def test_mass_deletion_circuit_breaker_wildcards_dilution_min_threshold_and_download_only(
         self,
     ) -> None:
@@ -920,108 +792,6 @@ class Phase2AdversarialVerificationTest(unittest.TestCase):
         finally:
             client_dl.close()
             state_dl.close()
-
-    def test_daemon_and_watcher_survive_webdav_protocol_error_without_leaking_secrets(self) -> None:
-        """
-        1. SyncDaemon catches WebDAVProtocolError (circuit breaker) cleanly, marks remote
-           disconnected, notifies watcher, and logs no secrets/Space IDs.
-        2. LocalSyncWatcher catches WebDAVProtocolError with backoff and retries on recovery.
-        """
-        daemon = SyncDaemon(self.config)
-        daemon.client.close()
-        daemon.client = self.client
-        daemon.engine = SyncEngine(self.config, daemon.state, self.client)
-        daemon.watcher = LocalSyncWatcher(
-            daemon.engine,
-            debounce_sec=0.02,
-            error_formatter=daemon._format_network_error,
-            retry_initial_backoff_sec=0.05,
-            retry_max_backoff_sec=0.2,
-        )
-
-        for i in range(20):
-            self.client.server_put_file(f"/Batch/f{i}.txt", f"v-{i}".encode())
-
-        fake_caps = ServerCapabilities(server_product="oCIS", version_string="5.0")
-        fake_observer = MagicMock()
-        sync_calls = 0
-        orig_sync = daemon.engine.sync_from_remote
-
-        def run_then_wipe_then_stop() -> bool:
-            nonlocal sync_calls
-            sync_calls += 1
-            if sync_calls == 1:
-                res = orig_sync()
-                # Trigger mass-deletion wipe for next cycle
-                self.client.server_delete("/Batch")
-                daemon.trigger_remote_check("test_wipe")
-                return res
-            if sync_calls == 2:
-                try:
-                    return orig_sync()
-                finally:
-                    daemon.request_stop()
-            return False
-
-        with (
-            self.assertLogs("owncloud_sync", level="WARNING") as log_ctx,
-            patch.object(self.client, "discover_endpoints", return_value=fake_caps),
-            patch.object(daemon.engine, "sync_from_remote", side_effect=run_then_wipe_then_stop),
-            patch("owncloud_sync.watcher.Observer", return_value=fake_observer),
-            patch.object(ServerPushListener, "start"),
-            patch.object(ServerPushListener, "stop"),
-        ):
-            daemon.run()
-
-        self.assertFalse(daemon._remote_connected)
-        for i in range(20):
-            self.assertTrue((self.local_dir / "Batch" / f"f{i}.txt").is_file())
-
-        log_text = "\n".join(r.getMessage() for r in log_ctx.records)
-        self.assertIn("Mass-deletion circuit breaker tripped", log_text)
-        self.assertNotIn("ultra_secret_pw_phase2", log_text)
-        self.assertNotIn("ultra_secret_hook_phase2", log_text)
-        self.assertNotIn("1111-secret-space", log_text)
-
-        # Watcher also catches WebDAVProtocolError and retries until upload succeeds
-        self.state.upsert("/", is_dir=True, remote_etag=self.client.nodes["/"].etag)
-        watcher = LocalSyncWatcher(
-            self.engine,
-            debounce_sec=0.02,
-            retry_initial_backoff_sec=0.05,
-            retry_max_backoff_sec=0.1,
-        )
-        new_file = self.local_dir / "proto_retry.txt"
-        new_file.write_bytes(b"retry-me")
-        attempts = 0
-        orig_sync_local = self.engine.sync_local_paths
-
-        def proto_fail_once(paths):
-            nonlocal attempts
-            attempts += 1
-            if attempts == 1:
-                raise WebDAVProtocolError("Expected HTTP 207 Multi-Status, got HTTP 200")
-            return orig_sync_local(paths)
-
-        with (
-            self.assertLogs("owncloud_sync.watcher", level="WARNING"),
-            patch("owncloud_sync.watcher.Observer", return_value=MagicMock()),
-            patch.object(self.engine, "sync_local_paths", side_effect=proto_fail_once),
-        ):
-            watcher.start()
-            try:
-                watcher.record_fs_path(new_file)
-                deadline = time.monotonic() + 3.0
-                while "/proto_retry.txt" not in self.client.nodes and time.monotonic() < deadline:
-                    time.sleep(0.02)
-            finally:
-                watcher.stop()
-        self.assertEqual(attempts, 2)
-        self.assertIn("/proto_retry.txt", self.client.nodes)
-
-    # =========================================================================
-    # 4. Two-Way Optimistic Locking (If-Match / If-None-Match) Edge Cases & Zero-Churn
-    # =========================================================================
 
     def test_if_match_412_identical_checksum_deleted_remote_dir_delete_and_policies(self) -> None:
         # 1. Identical content edited on both sides -> 412 links in-place without conflict copy!
@@ -1134,98 +904,6 @@ class Phase2AdversarialVerificationTest(unittest.TestCase):
                 finally:
                     client.close()
                     state.close()
-
-    def test_dotenv_example_and_stats_credentials_hygiene_for_phase2(self) -> None:
-        env_example = PROJECT_ROOT / ".env.example"
-        with patch.dict(
-            os.environ,
-            {"SYNC_LOCAL_DIR": str(self.local_dir), "SYNC_STATE_DB": str(self.state_db_path)},
-            clear=True,
-        ):
-            cfg = SyncConfig.from_env(dotenv_path=env_example)
-        self.assertEqual(cfg.max_remote_delete_ratio, 0.5)
-        self.assertEqual(cfg.min_tracked_files_for_delete_guard, 20)
-
-        # /stats and StateDB must never expose secrets
-        self.client.server_put_file("/Docs/item.txt", b"ok")
-        self.engine.sync_from_remote()
-        server = WebhookAndHealthServer(self.config, self.engine, on_trigger=lambda _: None)
-        server.start()
-        try:
-            assert server._server is not None
-            with urlopen_local(
-                f"http://127.0.0.1:{server._server.server_port}/stats", timeout=5
-            ) as resp:
-                body = resp.read().decode("utf-8")
-            self.assertNotIn("ultra_secret_pw_phase2", body)
-            self.assertNotIn("ultra_secret_hook_phase2", body)
-            self.assertNotIn("1111-secret-space", body)
-            json.loads(body)
-        finally:
-            server.stop()
-
-        conn = sqlite3.connect(str(self.state_db_path))
-        try:
-            dump = repr(conn.execute("SELECT * FROM sync_state").fetchall())
-        finally:
-            conn.close()
-        self.assertNotIn("ultra_secret_pw_phase2", dump)
-        self.assertNotIn("ultra_secret_hook_phase2", dump)
-
-    # =========================================================================
-    # 5. Round 2 Independent Audit: Fix Coverage & Newly Discovered Bugs
-    # =========================================================================
-
-    def test_propfind_xml_propstat_5xx_raises_webdav_protocol_error(self) -> None:
-        """Any 5xx status inside <d:propstat> must abort PROPFIND with WebDAVProtocolError."""
-        cfg = SyncConfig(
-            owncloud_url="https://owncloud.example.com",
-            username="nasuser",
-            password="pw",
-            local_dir=self.local_dir,
-            state_db_path=self.state_db_path,
-        )
-        real_client = OwnCloudWebDAVClient(cfg)
-        try:
-            for status_line in (
-                "HTTP/1.1 500 Internal Server Error",
-                "HTTP/1.1 502 Bad Gateway",
-                "HTTP/2 503 Service Unavailable",
-            ):
-                with self.subTest(status=status_line):
-                    xml = f"""<?xml version="1.0"?>
-                    <d:multistatus xmlns:d="DAV:">
-                      <d:response>
-                        <d:href>/remote.php/dav/files/nasuser/Docs/</d:href>
-                        <d:propstat>
-                          <d:prop>
-                            <d:getetag>"dir-etag"</d:getetag>
-                            <d:resourcetype><d:collection/></d:resourcetype>
-                          </d:prop>
-                          <d:status>HTTP/1.1 200 OK</d:status>
-                        </d:propstat>
-                      </d:response>
-                      <d:response>
-                        <d:href>/remote.php/dav/files/nasuser/Docs/flaky.txt</d:href>
-                        <d:propstat>
-                          <d:prop><d:getetag>"partial"</d:getetag></d:prop>
-                          <d:status>HTTP/1.1 200 OK</d:status>
-                        </d:propstat>
-                        <d:propstat>
-                          <d:prop><oc:checksums xmlns:oc="http://owncloud.org/ns"/></d:prop>
-                          <d:status>{status_line}</d:status>
-                        </d:propstat>
-                      </d:response>
-                    </d:multistatus>"""
-                    with patch.object(
-                        real_client.session,
-                        "request",
-                        return_value=_make_mock_response(207, xml),
-                    ):
-                        with self.assertRaises(WebDAVProtocolError):
-                            real_client.propfind_depth1("/Docs")
-        finally:
-            real_client.close()
 
     def test_upload_conflict_copy_uuid_fallback_preserves_all_20_remote_copies_and_unsuppresses_on_error(
         self,
@@ -1439,56 +1117,6 @@ class Phase2AdversarialVerificationTest(unittest.TestCase):
         self.assertEqual((self.local_dir / "Work" / "c.txt").read_bytes(), b"c-remote-race-v2")
         self.assertEqual((self.local_dir / "Work" / "b.txt").read_bytes(), b"b-remote-race-v2")
 
-    def test_bug_propfind_xml_response_level_5xx_status_silently_drops_resource_and_deletes_locally(
-        self,
-    ) -> None:
-        """
-        BUG EXPOSURE (webdav.py:559-591): RFC 4918 Section 13/14.24 allows whole-resource errors
-        in a 207 Multi-Status to use a response-level <d:status> directly under <d:response>
-        (without <d:propstat>), e.g. when an external storage mount or backend shard returns 503.
-        `_parse_propfind_xml()` checks only `<d:propstat><d:status>` and ignores `<d:response><d:status>`,
-        silently omitting the resource from `propfind_depth1()` — causing `SyncEngine` to treat it
-        as remotely deleted and permanently delete the local file!
-        """
-        cfg = SyncConfig(
-            owncloud_url="https://owncloud.example.com",
-            username="nasuser",
-            password="pw",
-            local_dir=self.local_dir,
-            state_db_path=self.state_db_path,
-        )
-        real_client = OwnCloudWebDAVClient(cfg)
-        try:
-            xml = """<?xml version="1.0"?>
-            <d:multistatus xmlns:d="DAV:">
-              <d:response>
-                <d:href>/remote.php/dav/files/nasuser/Docs/</d:href>
-                <d:propstat>
-                  <d:prop>
-                    <d:getetag>"dir-etag-2"</d:getetag>
-                    <d:resourcetype><d:collection/></d:resourcetype>
-                  </d:prop>
-                  <d:status>HTTP/1.1 200 OK</d:status>
-                </d:propstat>
-              </d:response>
-              <d:response>
-                <d:href>/remote.php/dav/files/nasuser/Docs/important.txt</d:href>
-                <d:status>HTTP/1.1 503 Service Unavailable</d:status>
-              </d:response>
-            </d:multistatus>"""
-            with patch.object(
-                real_client.session,
-                "request",
-                return_value=_make_mock_response(207, xml),
-            ):
-                with self.assertRaises(
-                    WebDAVProtocolError,
-                    msg="Response-level 503 <d:status> under <d:response> was silently dropped instead of raising WebDAVProtocolError!",
-                ):
-                    real_client.propfind_depth1("/Docs")
-        finally:
-            real_client.close()
-
     def test_bug_upload_conflict_copy_412_during_sync_from_remote_masks_other_clients_conflict_copy(
         self,
     ) -> None:
@@ -1603,36 +1231,6 @@ class Phase2AdversarialVerificationTest(unittest.TestCase):
                 deletes_before + 1,
                 "Spurious DELETE requests were sent for orphaned children of a directory replaced by a file!",
             )
-
-    def test_bug_upload_file_empty_if_match_drops_if_none_match(self) -> None:
-        """
-        BUG EXPOSURE (webdav.py:491-498): In `upload_file()`, if a caller passes a blank/empty-quoted
-        `if_match` (e.g. '""' or '   ') alongside `if_none_match='*'`, the `if if_match:` branch runs,
-        formats to None, and skips `elif if_none_match:` — silently dropping `If-None-Match: *`!
-        """
-        cfg = SyncConfig(
-            owncloud_url="https://owncloud.example.com",
-            username="nasuser",
-            password="pw",
-            local_dir=self.local_dir,
-            state_db_path=self.state_db_path,
-        )
-        real_client = OwnCloudWebDAVClient(cfg)
-        src = self.local_dir / "guarded.txt"
-        src.write_bytes(b"hello")
-        try:
-            put_resp = _make_mock_response(201, headers={"ETag": '"e1"'})
-            with patch.object(real_client.session, "put", return_value=put_resp) as mock_put:
-                real_client.upload_file("/guarded.txt", src, if_match='""', if_none_match="*")
-            sent_headers = mock_put.call_args.kwargs.get("headers") or {}
-            self.assertNotIn("If-Match", sent_headers)
-            self.assertEqual(
-                sent_headers.get("If-None-Match"),
-                "*",
-                "Empty-quoted if_match silently suppressed if_none_match='*' in upload_file()!",
-            )
-        finally:
-            real_client.close()
 
 
 if __name__ == "__main__":

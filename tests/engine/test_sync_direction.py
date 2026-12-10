@@ -1,34 +1,16 @@
 from __future__ import annotations
 
-import ast
 import json
 import logging
 import os
 import shutil
 import sqlite3
-import tempfile
 import time
-try:
-    import tomllib
-except ImportError:  # pragma: no cover - Python 3.10
-    import tomli as tomllib  # type: ignore[no-redef]
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest.mock import MagicMock, patch
-
-import requests
-
-from owncloud_sync.config import SyncConfig
-from owncloud_sync.engine import SyncEngine
-from owncloud_sync.main import SyncDaemon, main
-from owncloud_sync.push_listener import WebhookAndHealthServer
-from owncloud_sync.state import StateDB
-from owncloud_sync.watcher import LocalSyncWatcher, _DebounceHandler
-from owncloud_sync.webdav import ServerCapabilities
-from _helpers import urlopen_local
-from test_sync_engine import FakeOwnCloudWebDAVClient
 
 try:
     from watchdog.events import FileCreatedEvent, FileDeletedEvent, FileModifiedEvent
@@ -37,216 +19,264 @@ except ImportError:  # pragma: no cover
     FileDeletedEvent = None  # type: ignore[assignment,misc]
     FileModifiedEvent = None  # type: ignore[assignment,misc]
 
+from owncloud_sync.config import SyncConfig
+from owncloud_sync.engine import SyncEngine
+from owncloud_sync.main import SyncDaemon
+from owncloud_sync.push_listener import WebhookAndHealthServer
+from owncloud_sync.state import StateDB
+from owncloud_sync.watcher import LocalSyncWatcher, _DebounceHandler
+from owncloud_sync.webdav import ServerCapabilities
+from tests._fakes import FakeOwnCloudWebDAVClient
+from tests._fixtures import SeededEngineTestCase, TempDirTestCase
+from tests._helpers import urlopen_local
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-
-class SyncDirectionAdversarialTest(unittest.TestCase):
-    """Independent verification and adversarial edge-case tests for sync_direction support."""
-
-    def setUp(self) -> None:
-        self.tmp_dir = tempfile.TemporaryDirectory()
-        self.base = Path(self.tmp_dir.name)
-        self.local_dir = self.base / "nas_sync"
-        self.state_db_path = self.base / "state" / "state.db"
-
-    def tearDown(self) -> None:
-        self.tmp_dir.cleanup()
-
-    def _make_config(
-        self,
-        *,
-        sync_direction: str = "two_way",
-        conflict_policy: str = "keep_both",
-        webhook_secret: str | None = "secret_webhook_token_789",
-        subdir: str = "default",
-    ) -> SyncConfig:
-        return SyncConfig(
+class SyncDirectionSeededTest(SeededEngineTestCase):
+    def test_sync_direction_download_only_behavior(self) -> None:
+        """
+        Verify download_only mode pulls remote creations/updates/deletions, never pushes
+        local changes or conflict copies to remote, preserves locally modified files on
+        remote deletion, disables local watcher in SyncDaemon, and reports sync_direction in /stats.
+        """
+        local_dir = Path(self.tmp_dir.name) / "dl_only_sync"
+        state_path = Path(self.tmp_dir.name) / "dl_only_state" / "state.db"
+        cfg = SyncConfig(
             owncloud_url="https://ocis.example.com",
             username="nasuser",
-            password="super_secret_pw_123",
-            local_dir=self.base / f"sync_{subdir}",
-            state_db_path=self.base / f"state_{subdir}" / "state.db",
-            sync_direction=sync_direction,
-            conflict_policy=conflict_policy,
+            password="pw",
+            local_dir=local_dir,
+            state_db_path=state_path,
+            sync_direction="download_only",
+            conflict_policy="keep_both",
             webhook_host="127.0.0.1",
             webhook_port=0,
-            webhook_secret=webhook_secret,
-            root_check_interval_sec=0.02,
-            local_debounce_sec=0.05,
+            root_check_interval_sec=0.05,
         )
+        state = StateDB(state_path)
+        client = FakeOwnCloudWebDAVClient(cfg)
+        client.server_put_file("/Docs/readme.txt", b"remote-v1", mtime=1700000100.0)
+        client.server_put_file("/Docs/delete_me.txt", b"bye", mtime=1700000100.0)
+        client.server_put_file("/OldDir/item.txt", b"old-item", mtime=1700000100.0)
+        engine = SyncEngine(cfg, state, client)
 
-    @staticmethod
-    def _make_http_503(
-        url: str = "https://ocis.example.com/dav/spaces/11111111-secret-space/",
-    ) -> requests.HTTPError:
-        resp = requests.Response()
-        resp.status_code = 503
-        resp.reason = "Service Unavailable"
-        resp.url = url
-        return requests.HTTPError(
-            f"503 Server Error: Service Unavailable for url: {url}",
-            response=resp,
+        try:
+            self.assertTrue(engine.sync_from_remote())
+            self.assertEqual((local_dir / "Docs" / "readme.txt").read_bytes(), b"remote-v1")
+            self.assertEqual(client.put_requests, 0)
+            self.assertEqual(client.mkcol_requests, 0)
+            self.assertEqual(client.delete_requests, 0)
+
+            # Local-only additions, edits, and deletions must NOT push to remote
+            (local_dir / "Docs" / "local_only.txt").write_bytes(b"stay-local")
+            (local_dir / "Docs" / "delete_me.txt").unlink()
+            watcher = LocalSyncWatcher(engine, debounce_sec=0.05)
+            watcher.record_fs_path(local_dir / "Docs" / "local_only.txt")
+            watcher.record_overflow()
+            self.assertEqual(watcher.flush_now(), 0)
+            self.assertEqual(engine.reconcile_local_untracked(), 0)
+            self.assertEqual(engine.sync_local_paths(["/Docs/local_only.txt", "/Docs/delete_me.txt"]), 0)
+            self.assertNotIn("/Docs/local_only.txt", client.nodes)
+            self.assertIn("/Docs/delete_me.txt", client.nodes)
+
+            # Conflict on keep_both: remote overwrites original path and conflict copy stays local-only
+            (local_dir / "Docs" / "readme.txt").write_bytes(b"local-conflict-edit")
+            client.server_put_file("/Docs/readme.txt", b"remote-v2", mtime=1700000200.0)
+            self.assertTrue(engine.sync_from_remote())
+            self.assertEqual((local_dir / "Docs" / "readme.txt").read_bytes(), b"remote-v2")
+            conflict_copies = list((local_dir / "Docs").glob("readme (conflict *).txt"))
+            self.assertEqual(len(conflict_copies), 1)
+            self.assertEqual(client.put_requests, 0)
+
+            # Remote deletion of modified local file/dir preserves modified/untracked files without re-uploading
+            (local_dir / "Docs" / "readme.txt").write_bytes(b"keep-after-remote-delete")
+            (local_dir / "OldDir" / "untracked.txt").write_bytes(b"keep-untracked")
+            client.server_delete("/Docs/readme.txt")
+            client.server_delete("/OldDir")
+            self.assertTrue(engine.sync_from_remote())
+            self.assertTrue((local_dir / "Docs" / "readme.txt").exists())
+            self.assertTrue((local_dir / "OldDir" / "untracked.txt").exists())
+            self.assertNotIn("/Docs/readme.txt", client.nodes)
+            self.assertNotIn("/OldDir/untracked.txt", client.nodes)
+            self.assertEqual(client.put_requests, 0)
+            self.assertEqual(client.mkcol_requests, 0)
+            self.assertEqual(client.delete_requests, 0)
+        finally:
+            state.close()
+
+        # SyncDaemon check for download_only
+        daemon_state_path = Path(self.tmp_dir.name) / "dl_daemon_state" / "state.db"
+        daemon_cfg = SyncConfig(
+            owncloud_url="https://ocis.example.com",
+            username="nasuser",
+            password="pw",
+            local_dir=Path(self.tmp_dir.name) / "dl_daemon_sync",
+            state_db_path=daemon_state_path,
+            sync_direction="download_only",
+            webhook_host="127.0.0.1",
+            webhook_port=0,
+            root_check_interval_sec=0.05,
         )
+        daemon_cfg.local_dir.mkdir(parents=True, exist_ok=True)
+        (daemon_cfg.local_dir / "should_not_upload.txt").write_bytes(b"local-only")
+        daemon = SyncDaemon(daemon_cfg)
+        fake_client = FakeOwnCloudWebDAVClient(daemon_cfg)
+        fake_client.server_put_file("/remote.txt", b"from-remote")
+        daemon.client = fake_client
+        daemon.engine = SyncEngine(daemon_cfg, daemon.state, fake_client)
+        daemon.watcher = LocalSyncWatcher(daemon.engine, debounce_sec=0.05)
 
-    # =========================================================================
-    # 1. SyncConfig Normalization, Precedence & Invalid Config Handling
-    # =========================================================================
+        fake_caps = ServerCapabilities(server_product="ownCloud Infinite Scale", version_string="5.0")
+        stats_payload: dict[str, object] = {}
 
-    def test_sync_config_post_init_normalizes_all_aliases_and_rejects_invalid(self) -> None:
-        alias_expectations = [
-            ("", "two_way", True, True),
-            ("   ", "two_way", True, True),
-            ("two_way", "two_way", True, True),
-            ("two-way", "two_way", True, True),
-            ("twoway", "two_way", True, True),
-            ("2way", "two_way", True, True),
-            ("2-way", "two_way", True, True),
-            ("bidirectional", "two_way", True, True),
-            ("BI-DIRECTIONAL", "two_way", True, True),
-            ("both", "two_way", True, True),
-            ("download_only", "download_only", True, False),
-            ("download-only", "download_only", True, False),
-            ("download", "download_only", True, False),
-            ("one_way", "download_only", True, False),
-            ("one-way", "download_only", True, False),
-            ("oneway", "download_only", True, False),
-            ("1way", "download_only", True, False),
-            ("1-way", "download_only", True, False),
-            ("one_way_download", "download_only", True, False),
-            ("one-way-download", "download_only", True, False),
-            ("remote_to_local", "download_only", True, False),
-            ("remote-to-local", "download_only", True, False),
-            ("pull", "download_only", True, False),
-            ("pull_only", "download_only", True, False),
-            ("pull-only", "download_only", True, False),
-            ("upload_only", "upload_only", False, True),
-            ("upload-only", "upload_only", False, True),
-            ("upload", "upload_only", False, True),
-            ("one_way_upload", "upload_only", False, True),
-            ("one-way-upload", "upload_only", False, True),
-            ("local_to_remote", "upload_only", False, True),
-            ("  LOCAL-TO-REMOTE  ", "upload_only", False, True),
-            ("push", "upload_only", False, True),
-            ("push_only", "upload_only", False, True),
-            ("push-only", "upload_only", False, True),
-        ]
-        for raw, expected, allow_down, allow_up in alias_expectations:
-            with self.subTest(raw=raw):
-                cfg = SyncConfig(
-                    owncloud_url="https://ocis.example.com",
-                    username="nasuser",
-                    password="pw",
-                    local_dir=self.local_dir,
-                    state_db_path=self.state_db_path,
-                    sync_direction=raw,
-                )
-                self.assertEqual(cfg.sync_direction, expected)
-                self.assertEqual(cfg.allows_remote_to_local, allow_down)
-                self.assertEqual(cfg.allows_local_to_remote, allow_up)
+        def poll_and_stop() -> None:
+            deadline = time.monotonic() + 3.0
+            while daemon._http_server is None or daemon._http_server._server is None:
+                if time.monotonic() > deadline:
+                    return
+                time.sleep(0.01)
+            port = daemon._http_server._server.server_address[1]
+            while time.monotonic() < deadline:
+                if daemon.engine.stats.root_etag_checks >= 2:
+                    with urlopen_local(f"http://127.0.0.1:{port}/stats", timeout=2) as resp:
+                        stats_payload.update(json.loads(resp.read().decode("utf-8")))
+                    daemon.stop()
+                    return
+                time.sleep(0.02)
+            daemon.stop()
 
-        for bad_value in ("mirror", "read_only", "two way", "none"):
-            with self.subTest(bad_value=bad_value):
-                with self.assertRaises(ValueError):
-                    SyncConfig(
-                        owncloud_url="https://ocis.example.com",
-                        username="nasuser",
-                        password="pw",
-                        local_dir=self.local_dir,
-                        state_db_path=self.state_db_path,
-                        sync_direction=bad_value,
-                    )
-
-    def test_from_env_dotenv_and_os_environ_precedence_for_sync_direction_and_mode(self) -> None:
-        empty_dotenv = self.base / "empty.env"
-        empty_dotenv.write_text("", encoding="utf-8")
-
-        base_env = {
-            "OWNCLOUD_URL": "https://ocis.example.com",
-            "OWNCLOUD_USERNAME": "nasuser",
-            "OWNCLOUD_PASSWORD": "pw",
-            "SYNC_LOCAL_DIR": str(self.local_dir),
-            "SYNC_STATE_DB": str(self.state_db_path),
-            "SYNC_DOTENV_PATH": str(empty_dotenv),
-        }
-
-        # Empty SYNC_DIRECTION in os.environ falls back to SYNC_MODE
-        with patch.dict(
-            os.environ,
-            {**base_env, "SYNC_DIRECTION": "   ", "SYNC_MODE": "upload_only"},
-            clear=True,
-        ):
-            cfg = SyncConfig.from_env()
-            self.assertEqual(cfg.sync_direction, "upload_only")
-
-        # os.environ SYNC_DIRECTION overrides .env SYNC_DIRECTION and .env SYNC_MODE
-        dotenv_dl = self.base / "dl.env"
-        dotenv_dl.write_text(
-            "OWNCLOUD_URL='https://ocis.example.com'\n"
-            "OWNCLOUD_USERNAME='nasuser'\n"
-            "OWNCLOUD_PASSWORD='pw'\n"
-            "SYNC_DIRECTION='download_only'\n"
-            "SYNC_MODE='two_way'\n",
-            encoding="utf-8",
-        )
-        with patch.dict(
-            os.environ,
-            {"SYNC_DIRECTION": "local_to_remote"},
-            clear=True,
-        ):
-            cfg_override = SyncConfig.from_env(dotenv_path=dotenv_dl)
-            self.assertEqual(cfg_override.sync_direction, "upload_only")
-
-        # .env SYNC_DIRECTION takes precedence over os.environ SYNC_MODE when os.environ SYNC_DIRECTION unset
-        with patch.dict(
-            os.environ,
-            {"SYNC_MODE": "upload_only"},
-            clear=True,
-        ):
-            cfg_dotenv_dir = SyncConfig.from_env(dotenv_path=dotenv_dl)
-            self.assertEqual(cfg_dotenv_dir.sync_direction, "download_only")
-
-        # .env SYNC_MODE fallback works when SYNC_DIRECTION is omitted in both .env and os.environ
-        dotenv_mode_only = self.base / "mode_only.env"
-        dotenv_mode_only.write_text(
-            "OWNCLOUD_URL='https://ocis.example.com'\n"
-            "OWNCLOUD_USERNAME='nasuser'\n"
-            "OWNCLOUD_PASSWORD='pw'\n"
-            "SYNC_MODE='upload_only'\n",
-            encoding="utf-8",
-        )
-        with patch.dict(os.environ, {}, clear=True):
-            cfg_dotenv_mode = SyncConfig.from_env(dotenv_path=dotenv_mode_only)
-            self.assertEqual(cfg_dotenv_mode.sync_direction, "upload_only")
-
-    def test_main_exits_2_on_invalid_sync_direction_without_leaking_secrets(self) -> None:
-        empty_dotenv = self.base / "empty.env"
-        empty_dotenv.write_text("", encoding="utf-8")
-        env = {
-            "OWNCLOUD_URL": "https://ocis.example.com",
-            "OWNCLOUD_USERNAME": "nasuser",
-            "OWNCLOUD_PASSWORD": "super_secret_pw_never_log",
-            "SYNC_WEBHOOK_SECRET": "super_secret_hook_never_log",
-            "SYNC_DIRECTION": "invalid_direction_xyz",
-            "SYNC_DOTENV_PATH": str(empty_dotenv),
-        }
+        import threading as _threading
+        t = _threading.Thread(target=poll_and_stop, daemon=True)
+        t.start()
         with (
-            patch.dict(os.environ, env, clear=True),
-            self.assertLogs("owncloud_sync.main", level="ERROR") as log_ctx,
-            self.assertRaises(SystemExit) as exit_ctx,
+            patch.object(fake_client, "discover_endpoints", return_value=fake_caps),
+            patch.object(daemon.watcher, "start") as mock_watcher_start,
+            patch("owncloud_sync.main.ServerPushListener") as mock_push_cls,
         ):
-            main()
-        self.assertEqual(exit_ctx.exception.code, 2)
-        joined_logs = "\n".join(r.getMessage() for r in log_ctx.records)
-        self.assertIn("Configuration error:", joined_logs)
-        self.assertIn("SYNC_DIRECTION", joined_logs)
-        self.assertNotIn("super_secret_pw_never_log", joined_logs)
-        self.assertNotIn("super_secret_hook_never_log", joined_logs)
+            daemon.run()
+        t.join(timeout=3)
+        self.assertEqual(mock_watcher_start.call_count, 0)
+        self.assertEqual(mock_push_cls.call_count, 1)
+        self.assertEqual(stats_payload.get("sync_direction"), "download_only")
+        self.assertTrue((daemon_cfg.local_dir / "remote.txt").exists())
+        self.assertNotIn("/should_not_upload.txt", fake_client.nodes)
 
-    # =========================================================================
-    # 2. download_only Zero-Churn, Conflict Policies & Data-Loss Prevention
-    # =========================================================================
+    def test_sync_direction_upload_only_behavior(self) -> None:
+        """
+        Verify upload_only mode pushes local creations/edits/deletions to remote,
+        never downloads remote files or applies remote deletions locally (0 GET / Depth:1 requests),
+        disables ServerPushListener in SyncDaemon, and reports sync_direction in /stats.
+        """
+        local_dir = Path(self.tmp_dir.name) / "ul_only_sync"
+        local_dir.mkdir(parents=True, exist_ok=True)
+        state_path = Path(self.tmp_dir.name) / "ul_only_state" / "state.db"
+        cfg = SyncConfig(
+            owncloud_url="https://ocis.example.com",
+            username="nasuser",
+            password="pw",
+            local_dir=local_dir,
+            state_db_path=state_path,
+            sync_direction="upload_only",
+            webhook_host="127.0.0.1",
+            webhook_port=0,
+            root_check_interval_sec=0.05,
+        )
+        state = StateDB(state_path)
+        client = FakeOwnCloudWebDAVClient(cfg)
+        client.server_put_file("/RemoteOnly/secret.txt", b"remote-only", mtime=1700000100.0)
+        engine = SyncEngine(cfg, state, client)
 
+        try:
+            # Local file created before startup
+            (local_dir / "NasDocs").mkdir(parents=True, exist_ok=True)
+            (local_dir / "NasDocs" / "report.txt").write_bytes(b"v1-nas")
+
+            # sync_from_remote returns False without downloading remote files or scanning subdirs
+            self.assertFalse(engine.sync_from_remote())
+            self.assertEqual(client.get_requests, 0)
+            self.assertEqual(client.depth1_requests, 0)
+            self.assertFalse((local_dir / "RemoteOnly" / "secret.txt").exists())
+
+            # reconcile_local_untracked pushes local file to remote
+            actions = engine.reconcile_local_untracked()
+            self.assertGreaterEqual(actions, 1)
+            self.assertEqual(client.nodes["/NasDocs/report.txt"].content, b"v1-nas")
+            self.assertEqual(client.get_requests, 0)
+
+            # Edit locally -> sync_local_paths uploads update
+            (local_dir / "NasDocs" / "report.txt").write_bytes(b"v2-nas-updated")
+            pushed = engine.sync_local_paths(["/NasDocs/report.txt"])
+            self.assertEqual(pushed, 1)
+            self.assertEqual(client.nodes["/NasDocs/report.txt"].content, b"v2-nas-updated")
+
+            # Remote deletion of /NasDocs/report.txt must NOT delete local file in upload_only mode
+            client.server_delete("/NasDocs/report.txt")
+            self.assertFalse(engine.sync_from_remote())
+            self.assertTrue((local_dir / "NasDocs" / "report.txt").exists())
+            self.assertEqual(client.get_requests, 0)
+            self.assertEqual(client.depth1_requests, 0)
+        finally:
+            state.close()
+
+        # SyncDaemon check for upload_only
+        daemon_state_path = Path(self.tmp_dir.name) / "ul_daemon_state" / "state.db"
+        daemon_cfg = SyncConfig(
+            owncloud_url="https://ocis.example.com",
+            username="nasuser",
+            password="pw",
+            local_dir=Path(self.tmp_dir.name) / "ul_daemon_sync",
+            state_db_path=daemon_state_path,
+            sync_direction="upload_only",
+            webhook_host="127.0.0.1",
+            webhook_port=0,
+            root_check_interval_sec=0.05,
+        )
+        daemon_cfg.local_dir.mkdir(parents=True, exist_ok=True)
+        (daemon_cfg.local_dir / "nas_created.txt").write_bytes(b"hello-remote")
+        daemon = SyncDaemon(daemon_cfg)
+        fake_client = FakeOwnCloudWebDAVClient(daemon_cfg)
+        fake_client.server_put_file("/other_remote.txt", b"should-not-download")
+        daemon.client = fake_client
+        daemon.engine = SyncEngine(daemon_cfg, daemon.state, fake_client)
+        daemon.watcher = LocalSyncWatcher(daemon.engine, debounce_sec=0.05)
+
+        fake_caps = ServerCapabilities(server_product="ownCloud Infinite Scale", version_string="5.0")
+        stats_payload: dict[str, object] = {}
+
+        import threading as _threading
+        def poll_and_stop() -> None:
+            deadline = time.monotonic() + 3.0
+            while daemon._http_server is None or daemon._http_server._server is None:
+                if time.monotonic() > deadline:
+                    return
+                time.sleep(0.01)
+            port = daemon._http_server._server.server_address[1]
+            while time.monotonic() < deadline:
+                if daemon.engine.stats.root_etag_checks >= 2:
+                    with urlopen_local(f"http://127.0.0.1:{port}/stats", timeout=2) as resp:
+                        stats_payload.update(json.loads(resp.read().decode("utf-8")))
+                    daemon.stop()
+                    return
+                time.sleep(0.02)
+            daemon.stop()
+
+        t = _threading.Thread(target=poll_and_stop, daemon=True)
+        t.start()
+        with (
+            patch.object(fake_client, "discover_endpoints", return_value=fake_caps),
+            patch.object(daemon.watcher, "start") as mock_watcher_start,
+            patch("owncloud_sync.main.ServerPushListener") as mock_push_cls,
+        ):
+            daemon.run()
+        t.join(timeout=3)
+        self.assertEqual(mock_watcher_start.call_count, 1)
+        self.assertEqual(mock_push_cls.call_count, 0)
+        self.assertEqual(stats_payload.get("sync_direction"), "upload_only")
+        self.assertIn("/nas_created.txt", fake_client.nodes)
+        self.assertFalse((daemon_cfg.local_dir / "other_remote.txt").exists())
+        self.assertEqual(fake_client.get_requests, 0)
+
+
+class SyncDirectionTempDirTest(TempDirTestCase):
     def test_download_only_zero_churn_after_all_conflict_policies_and_remote_deletes(self) -> None:
         for policy in ("keep_both", "local_wins", "remote_wins"):
             with self.subTest(conflict_policy=policy):
@@ -471,10 +501,6 @@ class SyncDirectionAdversarialTest(unittest.TestCase):
         finally:
             state.close()
 
-    # =========================================================================
-    # 3. upload_only Deletions, Special Chars, Watcher, 404 & Daemon Recovery
-    # =========================================================================
-
     def test_upload_only_local_deletions_empty_dirs_special_chars_and_force_full_tree(self) -> None:
         cfg = self._make_config(sync_direction="upload_only", subdir="ul_full")
         state = StateDB(cfg.state_db_path)
@@ -582,7 +608,7 @@ class SyncDirectionAdversarialTest(unittest.TestCase):
             self.assertEqual(client.mkcol_requests, 0)
 
             # Remote root now becomes available
-            from test_sync_engine import FakeNode
+            from tests._fakes import FakeNode
 
             client.nodes["/"] = FakeNode(rel_path="/", is_dir=True, etag="etag-root-new")
             self.assertFalse(engine.sync_from_remote())
@@ -682,10 +708,6 @@ class SyncDirectionAdversarialTest(unittest.TestCase):
         self.assertNotIn("secret_webhook_token_789", all_logs)
         self.assertNotIn("11111111-secret-space", all_logs)
 
-    # =========================================================================
-    # 4. Mode Transition & Skill Audits (Credentials & Dependencies)
-    # =========================================================================
-
     def test_mode_switch_two_way_to_upload_only_preserves_local_on_remote_delete(self) -> None:
         cfg_two_way = self._make_config(sync_direction="two_way", subdir="mode_switch")
         state1 = StateDB(cfg_two_way.state_db_path)
@@ -726,50 +748,6 @@ class SyncDirectionAdversarialTest(unittest.TestCase):
             self.assertEqual(client2.nodes["/Shared/doc.txt"].content, b"v2-from-nas")
         finally:
             state2.close()
-
-    def test_all_third_party_imports_in_src_are_declared_in_pyproject_and_requirements(self) -> None:
-        pyproject = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        declared = {
-            dep.split(">=")[0].split("==")[0].split("<")[0].strip().lower()
-            for dep in pyproject["project"]["dependencies"]
-        }
-        req_declared = {
-            line.split("#", 1)[0].split(">=")[0].split("==")[0].split("<")[0].strip().lower()
-            for line in (PROJECT_ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
-            if line.split("#", 1)[0].strip()
-        }
-        self.assertEqual(declared, req_declared)
-
-        import_to_dist = {
-            "requests": "requests",
-            "watchdog": "watchdog",
-            "websocket": "websocket-client",
-        }
-        import sys as _sys
-
-        stdlib_names = getattr(_sys, "stdlib_module_names", set())
-        third_party_imports: set[str] = set()
-        for py_file in (PROJECT_ROOT / "src" / "owncloud_sync").glob("*.py"):
-            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        top = alias.name.split(".", 1)[0]
-                        if top not in stdlib_names and top != "owncloud_sync":
-                            third_party_imports.add(top)
-                elif isinstance(node, ast.ImportFrom):
-                    if node.level == 0 and node.module:
-                        top = node.module.split(".", 1)[0]
-                        if top not in stdlib_names and top != "owncloud_sync":
-                            third_party_imports.add(top)
-
-        for mod in third_party_imports:
-            self.assertIn(
-                mod,
-                import_to_dist,
-                f"Unexpected third-party import {mod!r} in src/owncloud_sync/",
-            )
-            self.assertIn(import_to_dist[mod], declared)
 
 
 if __name__ == "__main__":

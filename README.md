@@ -287,3 +287,10 @@ On the next start, existing identical local files are linked automatically via `
 PYTHONPATH=src python -m unittest discover -s tests -v
 ```
 *(In Windows PowerShell: `$env:PYTHONPATH = "src"; python -m unittest discover -s tests -v`)*
+
+Tests are grouped by component under `tests/` (`config`, `state`, `webdav`, `engine`, `watcher`, `push_listener`, `daemon`, `integration`). To run a single component package, pass `-t .` so shared test modules under `tests/` remain importable:
+
+```bash
+PYTHONPATH=src python -m unittest discover -s tests/engine -t . -v
+```
+*(In Windows PowerShell: `$env:PYTHONPATH = "src"; python -m unittest discover -s tests/engine -t . -v`)*
