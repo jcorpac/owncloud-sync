@@ -5,8 +5,10 @@ import os
 import signal
 import tempfile
 import threading
-import time
-import tomllib
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - Python 3.10
+    import tomli as tomllib  # type: ignore[no-redef]
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch

@@ -3,12 +3,10 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
-import logging
 import os
 import shutil
 import sqlite3
 import tempfile
-import threading
 import time
 import unittest
 import zlib
@@ -26,7 +24,6 @@ from owncloud_sync.state import StateDB
 from owncloud_sync.watcher import LocalSyncWatcher
 from owncloud_sync.webdav import (
     OwnCloudWebDAVClient,
-    RemoteItem,
     ServerCapabilities,
     WebDAVProtocolError,
 )

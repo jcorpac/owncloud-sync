@@ -8,7 +8,10 @@ import re
 import sys
 import tempfile
 import time
-import tomllib
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - Python 3.10
+    import tomli as tomllib  # type: ignore[no-redef]
 import types
 import unittest
 import urllib.error
@@ -1766,7 +1769,6 @@ class SkillDrivenQATest(unittest.TestCase):
                 time.sleep(0.02)
             daemon.stop()
 
-        stopper = types.SimpleNamespace()
         import threading as _threading
         t = _threading.Thread(target=poll_and_stop, daemon=True)
         t.start()

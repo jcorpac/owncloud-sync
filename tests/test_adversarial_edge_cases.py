@@ -1,18 +1,14 @@
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import tempfile
 import unittest
-import urllib.error
-import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
 from owncloud_sync.config import SyncConfig
 from owncloud_sync.engine import SyncEngine
-from owncloud_sync.push_listener import WebhookAndHealthServer
 from owncloud_sync.state import StateDB
 from owncloud_sync.watcher import LocalSyncWatcher
 from test_sync_engine import FakeOwnCloudWebDAVClient

@@ -13,7 +13,7 @@ import requests
 from owncloud_sync.config import SyncConfig
 from owncloud_sync.engine import SyncEngine
 from owncloud_sync.state import StateDB
-from owncloud_sync.webdav import OwnCloudWebDAVClient, RemoteItem, WebDAVProtocolError
+from owncloud_sync.webdav import OwnCloudWebDAVClient, WebDAVProtocolError
 from test_sync_engine import FakeOwnCloudWebDAVClient
 
 

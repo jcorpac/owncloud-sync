@@ -3,12 +3,9 @@ from __future__ import annotations
 import base64
 import email.utils
 import json
-import logging
 import os
 import sqlite3
 import tempfile
-import threading
-import time
 import unittest
 import urllib.error
 import urllib.request

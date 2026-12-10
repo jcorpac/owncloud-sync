@@ -4,7 +4,6 @@ import ast
 import contextlib
 import errno
 import json
-import logging
 import os
 import socket
 import sqlite3
@@ -32,7 +31,6 @@ import owncloud_sync.watcher as watcher_mod
 from owncloud_sync.watcher import LocalSyncWatcher, _DebounceHandler
 from owncloud_sync.webdav import (
     OwnCloudWebDAVClient,
-    RemoteItem,
     ServerCapabilities,
     WebDAVProtocolError,
 )

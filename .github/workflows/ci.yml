@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "phase-*"
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  test:
+    name: Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install dependencies and package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install --no-deps .
+          if [ "${{ matrix.python-version }}" = "3.10" ]; then pip install tomli; fi
+
+      - name: Verify CLI entrypoint import
+        run: |
+          python -c "import owncloud_sync; from owncloud_sync.main import main; print(owncloud_sync.__file__)"
+
+      - name: Run full unittest suite
+        env:
+          PYTHONPATH: src
+        run: python -W default -m unittest discover -s tests -v
+
+  lint-and-packaging:
+    name: Lint & Package Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lint and build tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install ruff build
+
+      - name: Run ruff static checks
+        run: ruff check src tests
+
+      - name: Build wheel and sdist
+        run: python -m build
+
+  docker-build:
+    name: Docker Image Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t owncloud-smart-sync:ci .
+
+      - name: Verify container package import
+        run: |
+          docker run --rm --entrypoint python owncloud-smart-sync:ci -c "import owncloud_sync; from owncloud_sync.main import SyncDaemon; print(SyncDaemon.__name__)"
