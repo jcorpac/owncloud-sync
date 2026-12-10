@@ -1084,10 +1084,13 @@ class SkillDrivenQATest(unittest.TestCase):
         fake_inotify_c.Inotify = DummyInotify  # type: ignore[attr-defined]
 
         watcher = LocalSyncWatcher(self.engine)
-        with patch.dict(sys.modules, {"watchdog.observers.inotify_c": fake_inotify_c}):
-            watcher._install_inotify_ignore_pruner()
-            dummy = DummyInotify()
-            dummy._add_dir_watch(os.fsencode(str(self.local_dir)), 0xFFF, recursive=True)
+        try:
+            with patch.dict(sys.modules, {"watchdog.observers.inotify_c": fake_inotify_c}):
+                watcher._install_inotify_ignore_pruner()
+                dummy = DummyInotify()
+                dummy._add_dir_watch(os.fsencode(str(self.local_dir)), 0xFFF, recursive=True)
+        finally:
+            watcher.stop()
 
         watched_rels = {
             self.engine.rel_path_for(Path(p))

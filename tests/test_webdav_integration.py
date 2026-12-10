@@ -747,13 +747,28 @@ class FullStackWebDAVIntegrationTest(unittest.TestCase):
             (ea_dir / "SYNOPHOTO_THUMB_M.jpg").write_bytes(b"ignore-me")
             time.sleep(0.25)
             self.assertFalse(any("@eaDir" in p for p in self.server.nodes))
+            emitters = getattr(watcher._observer, "_emitters", None) or ()
+            for emitter in list(emitters):
+                inotify_obj = getattr(emitter, "_inotify", None)
+                active_by_path = getattr(inotify_obj, "_active_callbacks_by_path", None)
+                if isinstance(active_by_path, dict):
+                    self.assertFalse(
+                        any(b"@eaDir" in p for p in active_by_path),
+                        f"@eaDir was unexpectedly watched: {list(active_by_path)}",
+                    )
 
             # 5. Delete file on disk -> live Observer -> HTTP DELETE
             f2.unlink()
             wait_until(
-                lambda: "/LiveDocs/note_renamed.txt" not in self.server.nodes,
+                lambda: "/LiveDocs/note_renamed.txt" not in self.server.nodes
+                and self.state.get("/LiveDocs/note_renamed.txt") is None
+                and self.state.get("/") is not None
+                and self.state.get("/").remote_etag == self.server.nodes["/"].etag
+                and not watcher.has_pending_events(),
                 "live delete push",
             )
+            with self.engine._sync_lock:
+                pass
 
             # 6. Zero-churn check after live watcher operations
             d0, d1 = self.client.depth0_requests, self.client.depth1_requests

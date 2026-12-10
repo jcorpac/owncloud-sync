@@ -157,6 +157,141 @@ class Phase4WatcherPushRenamesTest(unittest.TestCase):
         self.assertNotIn(watcher, _ACTIVE_WATCHERS)
         self.assertNotIn(self.engine, _ACTIVE_ENGINE_REF)
 
+    def test_watchdog7_inotify_fd_watch_group_pruner_overflow_and_is_alive(self) -> None:
+        (self.local_dir / "GoodDir" / "@eaDir").mkdir(parents=True)
+        (self.local_dir / "GoodDir" / "@eaDir" / "thumb.jpg").write_bytes(b"thumb")
+        (self.local_dir / "GoodDir" / "doc.txt").write_bytes(b"doc")
+        (self.local_dir / "@eaDir" / "nested").mkdir(parents=True)
+        (self.local_dir / "#recycle" / "trash").mkdir(parents=True)
+        (self.local_dir / "@tmp" / "scratch").mkdir(parents=True)
+        (self.local_dir / ".space" / "meta").mkdir(parents=True)
+        (self.local_dir / "LimitHitDir").mkdir()
+
+        watched_paths: list[str] = []
+
+        class DummyInotifyFD:
+            def add_callback(self, path: bytes, mask: int, callback: object, id_: object) -> int:
+                decoded = os.fsdecode(path)
+                if decoded.endswith("LimitHitDir"):
+                    raise OSError(errno.ENOSPC, "inotify watch limit reached")
+                watched_paths.append(decoded)
+                return len(watched_paths)
+
+            @staticmethod
+            def _parse_event_buffer(buf: bytes):
+                yield (-1, 0x00004000, 0, b"")
+
+        fake_inotify_c = types.ModuleType("watchdog.observers.inotify_c")
+        fake_inotify_c.InotifyFD = DummyInotifyFD  # type: ignore[attr-defined]
+
+        fake_inotify = types.ModuleType("watchdog.observers.inotify")
+        fake_inotify.os = os  # type: ignore[attr-defined]
+
+        class DummyInotifyWatchGroup:
+            def __init__(self, fd: DummyInotifyFD, path: bytes, *, is_recursive: bool = True) -> None:
+                self._inotify_fd = fd
+                self.path = path
+                self.event_mask = 0xFFF
+                self.is_recursive = is_recursive
+                self.follow_symlink = False
+                self._callbacks: list[bytes] = []
+
+            def _add_callback(self, path: bytes) -> None:
+                self._inotify_fd.add_callback(path, self.event_mask, self, id(self))
+                self._callbacks.append(path)
+
+            def _add_all_callbacks(self, path: bytes) -> None:
+                pass
+
+            def _recursive_simulate(self, src_path: bytes):
+                simulated: list[bytes] = []
+                for root, dirnames, filenames in fake_inotify.os.walk(src_path):
+                    for d in dirnames:
+                        simulated.append(os.path.join(root, d))
+                    for f in filenames:
+                        simulated.append(os.path.join(root, f))
+                return simulated
+
+        fake_inotify.InotifyWatchGroup = DummyInotifyWatchGroup  # type: ignore[attr-defined]
+
+        watcher = LocalSyncWatcher(self.engine, debounce_sec=0.02)
+        try:
+            with (
+                patch.dict(
+                    sys.modules,
+                    {
+                        "watchdog.observers.inotify_c": fake_inotify_c,
+                        "watchdog.observers.inotify": fake_inotify,
+                    },
+                ),
+                patch("owncloud_sync.watcher._LAST_INOTIFY_LIMIT_WARN", float("-inf")),
+                self.assertLogs("owncloud_sync.watcher", level="WARNING") as cm,
+            ):
+                watcher._install_inotify_ignore_pruner()
+                fd = DummyInotifyFD()
+                group = DummyInotifyWatchGroup(fd, os.fsencode(str(self.local_dir)), is_recursive=True)
+
+                # Dynamic ignored add_callback raises OSError(EACCES) at InotifyFD and is skipped cleanly at WatchGroup
+                with self.assertRaises(OSError) as err_ctx:
+                    fd.add_callback(os.fsencode(str(self.local_dir / "@eaDir")), 0xFFF, group, 1)
+                self.assertEqual(err_ctx.exception.errno, errno.EACCES)
+                group._add_callback(os.fsencode(str(self.local_dir / "@eaDir")))
+                self.assertEqual(group._callbacks, [])
+
+                # Startup _add_all_callbacks skips ignored trees and handles ENOSPC cleanly
+                group._add_all_callbacks(os.fsencode(str(self.local_dir)))
+                self.assertEqual(
+                    group._recursive_simulate(os.fsencode(str(self.local_dir / "@eaDir"))),
+                    [],
+                )
+                sim_good = group._recursive_simulate(os.fsencode(str(self.local_dir / "GoodDir")))
+                self.assertIn(os.fsencode(str(self.local_dir / "GoodDir" / "doc.txt")), sim_good)
+                self.assertFalse(any(b"@eaDir" in p for p in sim_good))
+
+                # IN_Q_OVERFLOW buffer event triggers overflow recovery
+                events = list(DummyInotifyFD._parse_event_buffer(b"fake"))
+                self.assertEqual(len(events), 1)
+                self.assertTrue(watcher.has_pending_events())
+
+            joined = "\n".join(cm.output)
+            self.assertIn("fs.inotify.max_user_watches", joined)
+            self.assertIn("IN_Q_OVERFLOW", joined)
+            self.assertFalse(any("@eaDir" in p or "#recycle" in p or "@tmp" in p or ".space" in p for p in watched_paths))
+
+            # EventsLostEvent (watchdog 7.x) triggers overflow recovery via _DebounceHandler
+            watcher2 = LocalSyncWatcher(self.engine, debounce_sec=0.02)
+            try:
+                handler = _DebounceHandler(watcher2)
+                lost_event = types.SimpleNamespace(event_type="events_lost", src_path=str(self.local_dir))
+                handler.on_any_event(lost_event)  # type: ignore[arg-type]
+                self.assertTrue(watcher2.has_pending_events())
+            finally:
+                watcher2.stop()
+
+            # is_alive checks emitter -> _inotify -> _inotify_fd (watchdog 7.x shared singleton thread)
+            watcher._worker_thread = MagicMock()
+            watcher._worker_thread.is_alive.return_value = True
+            dead_fd = MagicMock()
+            dead_fd.is_alive.return_value = False
+            alive_watch_group = MagicMock()
+            alive_watch_group.is_alive.return_value = True
+            alive_watch_group._inotify_fd = dead_fd
+            emitter = MagicMock()
+            emitter.is_alive.return_value = True
+            emitter._inotify = alive_watch_group
+            emitter._inotify_fd = None
+            obs = MagicMock()
+            obs.is_alive.return_value = True
+            obs._emitters = {emitter}
+            watcher._observer = obs
+            self.assertFalse(watcher.is_alive)
+            dead_fd.is_alive.return_value = True
+            self.assertTrue(watcher.is_alive)
+        finally:
+            watcher._observer = None
+            watcher._worker_thread = None
+            watcher.stop()
+
     def test_watcher_periodic_local_reconcile_catches_missed_file(self) -> None:
         self.engine.sync_from_remote()
         fake_observer = MagicMock()

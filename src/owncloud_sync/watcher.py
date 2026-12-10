@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import email.utils
 import errno
+import importlib
 import logging
 import math
 import os
@@ -29,6 +30,11 @@ try:
     )
     from watchdog.observers import Observer
 
+    try:
+        from watchdog.events import EventsLostEvent
+    except ImportError:  # pragma: no cover
+        EventsLostEvent = None  # type: ignore[assignment,misc]
+
     WATCHED_EVENT_TYPES: list[type[FileSystemEvent]] | None = [
         FileCreatedEvent,
         FileModifiedEvent,
@@ -39,6 +45,8 @@ try:
         DirDeletedEvent,
         DirMovedEvent,
     ]
+    if EventsLostEvent is not None:
+        WATCHED_EVENT_TYPES.append(EventsLostEvent)
 except ImportError:  # pragma: no cover
     FileSystemEvent = object  # type: ignore[assignment,misc]
     FileSystemEventHandler = object  # type: ignore[assignment,misc]
@@ -56,11 +64,15 @@ class _DebounceHandler(FileSystemEventHandler):
         self._watcher = watcher
 
     def on_any_event(self, event: FileSystemEvent) -> None:
-        if event.event_type in ("opened", "closed_no_write"):
+        event_type = getattr(event, "event_type", None)
+        if event_type in ("opened", "closed_no_write"):
+            return
+        if event_type == "events_lost":
+            self._watcher.record_overflow()
             return
         src = getattr(event, "src_path", None)
         dest = getattr(event, "dest_path", None)
-        if getattr(event, "event_type", None) == "moved" and src and dest:
+        if event_type == "moved" and src and dest:
             self._watcher.record_fs_move(Path(os_fsdecode(src)), Path(os_fsdecode(dest)))
             return
         if src:
@@ -89,6 +101,29 @@ def os_fsdecode(val: str | bytes) -> str:
     if isinstance(val, bytes):
         return val.decode("utf-8", errors="replace")
     return str(val)
+
+
+class _FilteredOsProxy:
+    """Module proxy for watchdog's `os` that prunes ignored/symlinked dirs in os.walk()."""
+
+    def __init__(self, target_os: object) -> None:
+        self._target_os = target_os
+
+    def walk(self, top, *args, **kwargs):
+        if LocalSyncWatcher._should_skip_inotify_watch(top):
+            return
+        for root, dirnames, filenames in self._target_os.walk(top, *args, **kwargs):  # type: ignore[attr-defined]
+            kept: list = []
+            for dirname in dirnames:
+                full_path = os.path.join(root, dirname)
+                if os.path.islink(full_path) or LocalSyncWatcher._should_skip_inotify_watch(full_path):
+                    continue
+                kept.append(dirname)
+            dirnames[:] = kept
+            yield root, dirnames, filenames
+
+    def __getattr__(self, name: str):
+        return getattr(self._target_os, name)
 
 
 _ACTIVE_WATCHERS_LOCK = threading.Lock()
@@ -141,7 +176,7 @@ class LocalSyncWatcher:
         self._overflow_handler = _InotifyOverflowLogHandler(self)
 
     @staticmethod
-    def _should_skip_inotify_watch(path: bytes) -> bool:
+    def _should_skip_inotify_watch(path: bytes | str) -> bool:
         """Returns True if path should be excluded from Linux kernel inotify watches."""
         with _ACTIVE_WATCHERS_LOCK:
             engines = [w.engine for w in _ACTIVE_WATCHERS]
@@ -177,11 +212,12 @@ class LocalSyncWatcher:
 
     def _install_inotify_ignore_pruner(self) -> None:
         """
-        On Linux, patches watchdog's Inotify._add_dir_watch, _add_watch, and _parse_event_buffer so:
+        On Linux, patches watchdog's inotify backend (6.x `Inotify` or 7.x `InotifyFD` +
+        `InotifyWatchGroup`) so:
         1. Both startup scans and runtime mkdir events skip ignored directories (@eaDir, #recycle,
            @tmp, .space) and symlinks instead of consuming kernel watches.
         2. Kernel watch-limit exhaustion (ENOSPC / EMFILE) emits an actionable WARNING.
-        3. Watchdog 6.x silent IN_Q_OVERFLOW events still trigger local reconciliation.
+        3. Watchdog IN_Q_OVERFLOW events still trigger local reconciliation.
         """
         with _ACTIVE_WATCHERS_LOCK:
             if self not in _ACTIVE_WATCHERS:
@@ -190,82 +226,11 @@ class LocalSyncWatcher:
                 _ACTIVE_ENGINE_REF.remove(self.engine)
             _ACTIVE_ENGINE_REF.append(self.engine)
         try:
-            from watchdog.observers import inotify_c
-            Inotify = inotify_c.Inotify
+            inotify_c = importlib.import_module("watchdog.observers.inotify_c")
         except Exception:
             return
 
-        if getattr(Inotify, "_owncloud_sync_patched", False):
-            return
-
-        orig_add_watch = Inotify._add_watch
-
-        if hasattr(inotify_c, "os"):
-            real_inotify_os = inotify_c.os
-
-            class _FilteredOsProxy:
-                """Module proxy for watchdog.observers.inotify_c.os that prunes ignored/symlinked dirs in os.walk()."""
-
-                def __init__(self, target_os: object) -> None:
-                    self._target_os = target_os
-
-                def walk(self, top, *args, **kwargs):
-                    for root, dirnames, filenames in self._target_os.walk(top, *args, **kwargs):  # type: ignore[attr-defined]
-                        kept: list = []
-                        for dirname in dirnames:
-                            full_path = os.path.join(root, dirname)
-                            if os.path.islink(full_path) or LocalSyncWatcher._should_skip_inotify_watch(full_path):
-                                continue
-                            kept.append(dirname)
-                        dirnames[:] = kept
-                        yield root, dirnames, filenames
-
-                def __getattr__(self, name: str):
-                    return getattr(self._target_os, name)
-
-            inotify_c.os = _FilteredOsProxy(real_inotify_os)  # type: ignore[assignment]
-
-        def _filtered_add_watch(inotify_self: Inotify, path: bytes, mask: int) -> int:
-            if LocalSyncWatcher._should_skip_inotify_watch(path):
-                raise OSError(errno.EACCES, "Ignored path skipped by owncloud-sync", path)
-            try:
-                return orig_add_watch(inotify_self, path, mask)
-            except OSError as exc:
-                if exc.errno in (errno.ENOSPC, errno.EMFILE):
-                    LocalSyncWatcher._warn_inotify_watch_limit(exc)
-                raise
-
-        def _filtered_add_dir_watch(inotify_self: Inotify, path: bytes, mask: int, *, recursive: bool) -> None:
-            if not os.path.isdir(path):
-                raise OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
-            inotify_self._add_watch(path, mask)
-            if recursive:
-                limit_hit = False
-                for root, dirnames, _ in os.walk(path):
-                    if limit_hit:
-                        dirnames[:] = []
-                        break
-                    kept_dirs: list[bytes] = []
-                    for dirname in dirnames:
-                        full_path = os.path.join(root, dirname)
-                        if os.path.islink(full_path) or LocalSyncWatcher._should_skip_inotify_watch(full_path):
-                            continue
-                        kept_dirs.append(dirname)
-                        try:
-                            inotify_self._add_watch(full_path, mask)
-                        except OSError as exc:
-                            if exc.errno in (errno.ENOSPC, errno.EMFILE):
-                                limit_hit = True
-                                break
-                            continue
-                    dirnames[:] = [] if limit_hit else kept_dirs
-
-        Inotify._add_watch = _filtered_add_watch  # type: ignore[method-assign]
-        Inotify._add_dir_watch = _filtered_add_dir_watch  # type: ignore[method-assign]
-
-        if hasattr(Inotify, "_parse_event_buffer"):
-            orig_parse = Inotify._parse_event_buffer
-
+        def _wrap_parse_event_buffer(orig_parse):
             def _wrapped_parse_event_buffer(event_buffer: bytes):
                 overflow_seen = False
                 for wd, mask, cookie, name in orig_parse(event_buffer):
@@ -280,9 +245,153 @@ class LocalSyncWatcher:
                             watcher_inst.record_overflow()
                     yield wd, mask, cookie, name
 
-            Inotify._parse_event_buffer = staticmethod(_wrapped_parse_event_buffer)  # type: ignore[method-assign]
+            return staticmethod(_wrapped_parse_event_buffer)
 
-        Inotify._owncloud_sync_patched = True  # type: ignore[attr-defined]
+        Inotify = getattr(inotify_c, "Inotify", None)
+        if Inotify is not None and not getattr(Inotify, "_owncloud_sync_patched", False):
+            orig_add_watch = Inotify._add_watch
+
+            if hasattr(inotify_c, "os") and not isinstance(inotify_c.os, _FilteredOsProxy):
+                inotify_c.os = _FilteredOsProxy(inotify_c.os)  # type: ignore[assignment]
+
+            def _filtered_add_watch(inotify_self: object, path: bytes, mask: int) -> int:
+                if LocalSyncWatcher._should_skip_inotify_watch(path):
+                    raise OSError(errno.EACCES, "Ignored path skipped by owncloud-sync", path)
+                try:
+                    return orig_add_watch(inotify_self, path, mask)
+                except OSError as exc:
+                    if exc.errno in (errno.ENOSPC, errno.EMFILE):
+                        LocalSyncWatcher._warn_inotify_watch_limit(exc)
+                    raise
+
+            def _filtered_add_dir_watch(
+                inotify_self: object, path: bytes, mask: int, *, recursive: bool
+            ) -> None:
+                if not os.path.isdir(path):
+                    raise OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
+                inotify_self._add_watch(path, mask)  # type: ignore[attr-defined]
+                if recursive:
+                    limit_hit = False
+                    for root, dirnames, _ in os.walk(path):
+                        if limit_hit:
+                            dirnames[:] = []
+                            break
+                        kept_dirs: list[bytes] = []
+                        for dirname in dirnames:
+                            full_path = os.path.join(root, dirname)
+                            if os.path.islink(full_path) or LocalSyncWatcher._should_skip_inotify_watch(full_path):
+                                continue
+                            kept_dirs.append(dirname)
+                            try:
+                                inotify_self._add_watch(full_path, mask)  # type: ignore[attr-defined]
+                            except OSError as exc:
+                                if exc.errno in (errno.ENOSPC, errno.EMFILE):
+                                    limit_hit = True
+                                    break
+                                continue
+                        dirnames[:] = [] if limit_hit else kept_dirs
+
+            Inotify._add_watch = _filtered_add_watch  # type: ignore[method-assign]
+            Inotify._add_dir_watch = _filtered_add_dir_watch  # type: ignore[method-assign]
+
+            if hasattr(Inotify, "_parse_event_buffer"):
+                Inotify._parse_event_buffer = _wrap_parse_event_buffer(Inotify._parse_event_buffer)  # type: ignore[method-assign]
+
+            Inotify._owncloud_sync_patched = True  # type: ignore[attr-defined]
+
+        InotifyFD = getattr(inotify_c, "InotifyFD", None)
+        if InotifyFD is None:
+            return
+
+        if not getattr(InotifyFD, "_owncloud_sync_patched", False):
+            if hasattr(InotifyFD, "add_callback"):
+                orig_add_callback = InotifyFD.add_callback
+
+                def _filtered_fd_add_callback(
+                    fd_self: object, path: bytes, mask: int, callback: object, id_: object
+                ) -> int:
+                    if LocalSyncWatcher._should_skip_inotify_watch(path):
+                        raise OSError(errno.EACCES, "Ignored path skipped by owncloud-sync", path)
+                    try:
+                        return orig_add_callback(fd_self, path, mask, callback, id_)
+                    except OSError as exc:
+                        if exc.errno in (errno.ENOSPC, errno.EMFILE):
+                            LocalSyncWatcher._warn_inotify_watch_limit(exc)
+                        raise
+
+                InotifyFD.add_callback = _filtered_fd_add_callback  # type: ignore[method-assign]
+
+            if hasattr(InotifyFD, "_parse_event_buffer"):
+                InotifyFD._parse_event_buffer = _wrap_parse_event_buffer(  # type: ignore[method-assign]
+                    InotifyFD._parse_event_buffer
+                )
+
+            InotifyFD._owncloud_sync_patched = True  # type: ignore[attr-defined]
+
+        try:
+            inotify_mod = importlib.import_module("watchdog.observers.inotify")
+        except Exception:
+            return
+
+        InotifyWatchGroup = getattr(inotify_mod, "InotifyWatchGroup", None)
+        if InotifyWatchGroup is not None and not getattr(InotifyWatchGroup, "_owncloud_sync_patched", False):
+            if hasattr(inotify_mod, "os") and not isinstance(inotify_mod.os, _FilteredOsProxy):
+                inotify_mod.os = _FilteredOsProxy(inotify_mod.os)  # type: ignore[assignment]
+
+            if hasattr(InotifyWatchGroup, "_add_callback"):
+                orig_group_add_callback = InotifyWatchGroup._add_callback
+
+                def _filtered_group_add_callback(group_self: object, path: bytes) -> None:
+                    if LocalSyncWatcher._should_skip_inotify_watch(path):
+                        return
+                    orig_group_add_callback(group_self, path)
+
+                InotifyWatchGroup._add_callback = _filtered_group_add_callback  # type: ignore[method-assign]
+
+            if hasattr(InotifyWatchGroup, "_add_all_callbacks"):
+
+                def _filtered_group_add_all_callbacks(group_self: object, path: bytes) -> None:
+                    if LocalSyncWatcher._should_skip_inotify_watch(path):
+                        return
+                    is_dir = os.path.isdir(path)
+                    group_self._add_callback(path)  # type: ignore[attr-defined]
+                    if is_dir and getattr(group_self, "is_recursive", False):
+                        follow_symlink = bool(getattr(group_self, "follow_symlink", False))
+                        limit_hit = False
+                        for root, dirnames, _ in os.walk(path, followlinks=follow_symlink):
+                            if limit_hit:
+                                dirnames[:] = []
+                                break
+                            kept_dirs: list[bytes] = []
+                            for dirname in dirnames:
+                                full_path = os.path.join(root, dirname)
+                                if (not follow_symlink and os.path.islink(full_path)) or (
+                                    LocalSyncWatcher._should_skip_inotify_watch(full_path)
+                                ):
+                                    continue
+                                kept_dirs.append(dirname)
+                                try:
+                                    group_self._add_callback(full_path)  # type: ignore[attr-defined]
+                                except OSError as exc:
+                                    if exc.errno in (errno.ENOSPC, errno.EMFILE):
+                                        limit_hit = True
+                                        break
+                                    continue
+                            dirnames[:] = [] if limit_hit else kept_dirs
+
+                InotifyWatchGroup._add_all_callbacks = _filtered_group_add_all_callbacks  # type: ignore[method-assign]
+
+            if hasattr(InotifyWatchGroup, "_recursive_simulate"):
+                orig_recursive_simulate = InotifyWatchGroup._recursive_simulate
+
+                def _filtered_recursive_simulate(group_self: object, src_path: bytes):
+                    if LocalSyncWatcher._should_skip_inotify_watch(src_path):
+                        return []
+                    return orig_recursive_simulate(group_self, src_path)
+
+                InotifyWatchGroup._recursive_simulate = _filtered_recursive_simulate  # type: ignore[method-assign]
+
+            InotifyWatchGroup._owncloud_sync_patched = True  # type: ignore[attr-defined]
 
     def record_fs_path(self, local_path: Path) -> None:
         if not self.engine.config.allows_local_to_remote:
@@ -432,6 +541,14 @@ class LocalSyncWatcher:
                     is_buf_alive = getattr(inotify_buf, "is_alive", None)
                     if callable(is_buf_alive) and not is_buf_alive():
                         return False
+                    buf_fd = getattr(inotify_buf, "_inotify_fd", None)
+                    is_buf_fd_alive = getattr(buf_fd, "is_alive", None) if buf_fd is not None else None
+                    if callable(is_buf_fd_alive) and not is_buf_fd_alive():
+                        return False
+                emitter_fd = getattr(emitter, "_inotify_fd", None)
+                is_emitter_fd_alive = getattr(emitter_fd, "is_alive", None) if emitter_fd is not None else None
+                if callable(is_emitter_fd_alive) and not is_emitter_fd_alive():
+                    return False
         return True
 
     @staticmethod
