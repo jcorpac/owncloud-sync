@@ -66,6 +66,9 @@ class SyncConfig:
     # Local inotify write-settle debounce window in seconds
     local_debounce_sec: float = 2.0
 
+    # Optional periodic local filesystem reconciliation interval in seconds (0 disables)
+    local_reconcile_interval_sec: float = 0.0
+
     # Sync direction: "two_way" (default, bidirectional), "download_only" (remote -> local), or "upload_only" (local -> remote)
     sync_direction: str = "two_way"
 
@@ -127,6 +130,16 @@ class SyncConfig:
         ):
             raise ValueError(
                 f"Invalid SYNC_LOCAL_DEBOUNCE_SEC={self.local_debounce_sec!r}; must be >= 0."
+            )
+        if (
+            isinstance(self.local_reconcile_interval_sec, bool)
+            or not isinstance(self.local_reconcile_interval_sec, (int, float))
+            or not math.isfinite(self.local_reconcile_interval_sec)
+            or self.local_reconcile_interval_sec < 0
+        ):
+            raise ValueError(
+                f"Invalid SYNC_LOCAL_RECONCILE_INTERVAL_SEC={self.local_reconcile_interval_sec!r}; "
+                "must be >= 0 (0 disables periodic local reconciliation)."
             )
         if (
             isinstance(self.request_timeout_sec, bool)
@@ -389,6 +402,7 @@ class SyncConfig:
             remote_subpath=cls.normalize_rel_path(remote_subpath),
             root_check_interval_sec=_parse_float("SYNC_ROOT_CHECK_INTERVAL_SEC", "30"),
             local_debounce_sec=_parse_float("SYNC_LOCAL_DEBOUNCE_SEC", "2.0"),
+            local_reconcile_interval_sec=_parse_float("SYNC_LOCAL_RECONCILE_INTERVAL_SEC", "0"),
             sync_direction=sync_direction,
             conflict_policy=conflict_policy,
             max_remote_delete_ratio=_parse_float("SYNC_MAX_REMOTE_DELETE_RATIO", "0.5"),

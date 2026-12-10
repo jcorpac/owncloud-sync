@@ -148,6 +148,7 @@ class OwnCloudWebDAVClient:
         self.get_requests: int = 0
         self.delete_requests: int = 0
         self.mkcol_requests: int = 0
+        self.move_requests: int = 0
         self.chunked_uploads: int = 0
 
     def close(self) -> None:
@@ -1000,6 +1001,47 @@ class OwnCloudWebDAVClient:
         )
         if resp.status_code not in (200, 204, 404):
             resp.raise_for_status()
+
+    def move(
+        self,
+        src_rel: str,
+        dst_rel: str,
+        *,
+        overwrite: bool = False,
+        if_match: str | None = None,
+    ) -> str:
+        """Moves/renames a remote file or directory via WebDAV MOVE and returns its new ETag."""
+        src_norm = SyncConfig.normalize_rel_path(src_rel)
+        dst_norm = SyncConfig.normalize_rel_path(dst_rel)
+        if src_norm == "/" or dst_norm == "/":
+            raise ValueError("Cannot WebDAV MOVE root '/'.")
+        self.move_requests += 1
+        headers: dict[str, str] = {
+            "Destination": self._url_for(dst_norm),
+            "Overwrite": "T" if overwrite else "F",
+        }
+        formatted_if_match = self._format_etag_header(if_match) if if_match else None
+        if formatted_if_match:
+            headers["If-Match"] = formatted_if_match
+        resp = self.session.request(
+            "MOVE",
+            self._url_for(src_norm),
+            headers=headers,
+            timeout=self.config.request_timeout_sec,
+        )
+        resp.raise_for_status()
+        if resp.status_code not in (200, 201, 204):
+            raise WebDAVProtocolError(
+                f"Expected HTTP 201/204 for WebDAV MOVE {src_norm} -> {dst_norm}, got HTTP {resp.status_code}."
+            )
+        etag = (
+            self._clean_etag(self._header_str(getattr(resp, "headers", None), "ETag"))
+            or self._clean_etag(self._header_str(getattr(resp, "headers", None), "OC-ETag"))
+        )
+        if not etag:
+            item = self.propfind_depth0(dst_norm)
+            etag = item.etag if item else ""
+        return etag
 
     def _parse_propfind_xml(self, xml_text: str, requested_rel_path: str) -> list[RemoteItem]:
         try:

@@ -17,10 +17,11 @@ Generic WebDAV clients (including Synology Cloud Sync's built-in WebDAV provider
 
 1. **Single-Request Root `ETag` Check (`Depth: 0`)**: Each idle check sends **one ~300-byte `PROPFIND` on `/`**. If the root `ETag` matches `state.db`, **0 subdirectories are queried and 0 NAS folders are touched**.
 2. **Pruned `ETag`-Tree Diffing**: When the root `ETag` *does* change, only modified directory branches are walked (`pruned_unchanged_dirs` skips every unchanged folder).
-3. **Real-Time Local `inotify` Watcher**: Pushes local additions, edits, and deletions immediately after a short write-settle debounce (`SYNC_LOCAL_DEBOUNCE_SEC=2.0`) and refreshes ancestor ETags up to `/` so your own upload never triggers a remote crawl.
-4. **Auto-Discovered Server Push (`notify_push` / SSE)**: Automatically subscribes to push notifications when advertised by the remote server.
-5. **Safe Reconnect to Existing Folders**: Uses remote `oc:checksums` (`SHA256` / `SHA1` / `MD5` / `ADLER32`) to link matching local files without re-downloading or overwriting your existing data.
-6. **Synology & Graceful Error Handling**: Ignores `@eaDir`, `#recycle`, `@tmp`, `.SynologyWorkingDirectory`, and `.space`, and recovers cleanly from transient network or HTTP `5xx` errors without noisy stack traces.
+3. **Real-Time Local `inotify` Watcher & Rename Optimization**: Pushes local additions, edits, renames (via WebDAV `MOVE`), and deletions immediately after a short write-settle debounce (`SYNC_LOCAL_DEBOUNCE_SEC=2.0`) and refreshes ancestor ETags up to `/` so your own upload never triggers a remote crawl. Remote renames with matching `oc:id` are also renamed locally without re-downloading.
+4. **Server Push (`notify_push` WebSocket / Manual SSE Override)**: Automatically discovers and subscribes to `notify_push` WebSocket endpoints advertised via OCS capabilities, or connects to an explicit WebSocket (`ws://`/`wss://`) or Server-Sent Events (`http://`/`https://`) endpoint configured via `SYNC_PUSH_ENDPOINT_OVERRIDE`.
+5. **Chunked Uploads & Data-Loss Guardrails**: Supports large-file uploads via oCIS TUS or ownCloud/Nextcloud DAV chunking v2 (`SYNC_UPLOAD_CHUNK_SIZE_MB`), protects concurrent edits with WebDAV `If-Match`/`If-None-Match` conditional headers, verifies download checksums/sizes, and includes a mass-deletion circuit breaker (`SYNC_MAX_REMOTE_DELETE_RATIO`).
+6. **Safe Reconnect to Existing Folders**: Uses remote `oc:checksums` (`SHA256` / `SHA1` / `MD5` / `ADLER32`) to link matching local files without re-downloading or overwriting your existing data.
+7. **Synology & Graceful Error Handling**: Ignores `@eaDir`, `#recycle`, `@tmp`, `.SynologyWorkingDirectory`, and `.space`, skips symlinks safely, isolates per-file errors so healthy siblings continue syncing, and recovers cleanly from transient network or HTTP `5xx` outages with exponential backoff.
 
 ---
 
@@ -145,10 +146,14 @@ All settings in `.env` have sensible defaults except the three required `OWNCLOU
 | `TZ` | `America/Chicago` | Container timezone for logs and timestamps. |
 | `SYNC_DIRECTION` | `two_way` | Sync mode: `two_way`, `download_only` (`one_way`), or `upload_only`. |
 | `SYNC_CONFLICT_POLICY` | `keep_both` | When both sides edit a file simultaneously: `keep_both` (saves conflict copy), `remote_wins`, or `local_wins`. |
+| `SYNC_MAX_REMOTE_DELETE_RATIO` | `0.5` | Mass-deletion circuit breaker: abort remote deletions if a single pass tries to delete `>= ratio` of tracked files (`0` disables). |
+| `SYNC_MIN_FILES_FOR_DELETE_GUARD` | `20` | Minimum tracked file count before `SYNC_MAX_REMOTE_DELETE_RATIO` activates. |
+| `SYNC_UPLOAD_CHUNK_SIZE_MB` | `50` | Chunk size in MB for large-file uploads (oCIS TUS or DAV chunking v2; `0` disables chunked uploads). |
 | `SYNC_ROOT_CHECK_INTERVAL_SEC` | `30` | Seconds between single-request `Depth: 0` Root `ETag` checks. |
 | `SYNC_LOCAL_DEBOUNCE_SEC` | `2.0` | Seconds to wait after local file writes before uploading. |
-| `SYNC_ENABLE_SERVER_PUSH` | `true` | Auto-discover server push (`notify_push` WebSocket or SSE) if supported. |
-| `SYNC_PUSH_ENDPOINT_OVERRIDE` | *(empty)* | Optional explicit WebSocket/SSE push URL override. |
+| `SYNC_LOCAL_RECONCILE_INTERVAL_SEC` | `0` | Optional periodic full local reconciliation interval in seconds (`0` disables; e.g., `3600` on large Linux trees as an `inotify` safety net). |
+| `SYNC_ENABLE_SERVER_PUSH` | `true` | Auto-discover `notify_push` WebSocket endpoints via OCS capabilities when advertised by the server. |
+| `SYNC_PUSH_ENDPOINT_OVERRIDE` | *(empty)* | Explicit WebSocket (`ws://`/`wss://`) or Server-Sent Events (`http://`/`https://`) push URL override. |
 | `SYNC_IGNORE_PATTERNS` | *(empty)* | Comma-separated extra glob patterns to ignore in addition to built-in rules (`@eaDir`, `#recycle`, `@tmp`, `.SynologyWorkingDirectory`, `.space`, `.DS_Store`, `Thumbs.db`, Office locks, etc.). |
 | `SYNC_WEBHOOK_PORT` | `18080` | Port for `/health`, `/stats`, and `/notify` (changed from `8080` to avoid Synology DSM conflicts). |
 | `SYNC_WEBHOOK_SECRET` | *(empty)* | Optional shared secret required for `POST /notify` (`X-Webhook-Secret` or `Authorization: Bearer ...`). |
@@ -195,12 +200,12 @@ docker compose up -d --force-recreate
 
 ### Health & Telemetry Endpoints (`/health` & `/stats`)
 
-Check that the daemon is healthy:
+Check that the daemon is healthy (returns HTTP `200` when `state.db`, coordinator, and watcher are healthy, or HTTP `503` if unhealthy):
 ```bash
 curl http://localhost:18080/health
 ```
 
-Inspect live zero-churn metrics:
+Inspect live zero-churn and runtime metrics:
 ```bash
 curl http://localhost:18080/stats
 ```
@@ -219,14 +224,23 @@ Example `/stats` response:
   "files_downloaded": 1,
   "files_uploaded": 2,
   "files_linked_existing": 0,
+  "files_moved_locally": 0,
+  "files_moved_remotely": 0,
+  "chunked_uploads": 0,
   "remote_deletes_applied_locally": 0,
   "local_deletes_pushed_remotely": 0,
   "conflicts_resolved": 0,
+  "file_errors": 0,
   "push_events_received": 3,
   "inotify_overflow_recoveries": 0,
   "last_root_etag": "672e9f10a8b42",
   "last_check_timestamp": 1763240000.0,
-  "last_sync_timestamp": 1763239910.0
+  "last_sync_timestamp": 1763239910.0,
+  "remote_connected": true,
+  "last_error": null,
+  "watcher_alive": true,
+  "push_listener_active": true,
+  "pending_local_events": 0
 }
 ```
 Notice `skipped_unchanged_roots: 119` out of `120` checks—119 polling intervals finished with a single `Depth: 0` request on `/` without scanning any of the 1,420 folders.

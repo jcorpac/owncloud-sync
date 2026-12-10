@@ -42,6 +42,8 @@ class SyncStats:
     files_downloaded: int = 0
     files_uploaded: int = 0
     files_linked_existing: int = 0
+    files_moved_locally: int = 0
+    files_moved_remotely: int = 0
     remote_deletes_applied_locally: int = 0
     local_deletes_pushed_remotely: int = 0
     conflicts_resolved: int = 0
@@ -69,11 +71,13 @@ class SyncEngine:
         self._sync_lock = threading.RLock()
         self._suppressed_lock = threading.Lock()
         self._suppressed_paths: dict[str, float] = {}
+        self._suppressed_subtrees: dict[str, float] = {}
         self._active_suppressed_counts: dict[str, int] = {}
         self._last_suppression_prune: float = time.monotonic()
         self._remote_walk_uploaded_parents: set[str] | None = None
         self._pending_remote_deletions: list[SyncEntry] | None = None
         self._deferred_dir_upserts: dict[str, tuple[RemoteItem, Path]] | None = None
+        self._remote_moved_old_paths: set[str] | None = None
         self._batch_had_precondition_failure: bool = False
 
         self.config.local_dir.mkdir(parents=True, exist_ok=True)
@@ -96,15 +100,22 @@ class SyncEngine:
             reason = (exc.response.reason or "").strip()
             return f"HTTP {exc.response.status_code} ({reason})" if reason else f"HTTP {exc.response.status_code}"
         text = re.sub(r"\s+(?:for|with)\s+url:\s+\S+", "", str(exc), flags=re.IGNORECASE)
-        text = re.sub(r"https?://[^\s'\")]+", "<redacted-url>", text)
+        text = re.sub(r"(?:https?|wss?)://[^\s'\")]+", "<redacted-url>", text, flags=re.IGNORECASE)
         return f"{type(exc).__name__}: {text.strip()}"
 
     def _prune_expired_suppressions_locked(self, now: float) -> None:
-        if len(self._suppressed_paths) < 64 and (now - self._last_suppression_prune) < 30.0:
+        if (
+            len(self._suppressed_paths) < 64
+            and len(self._suppressed_subtrees) < 32
+            and (now - self._last_suppression_prune) < 30.0
+        ):
             return
         expired = [p for p, exp in self._suppressed_paths.items() if now > exp]
         for p in expired:
             del self._suppressed_paths[p]
+        expired_subtrees = [p for p, exp in self._suppressed_subtrees.items() if now > exp]
+        for p in expired_subtrees:
+            del self._suppressed_subtrees[p]
         self._last_suppression_prune = now
 
     def suppress_local_path(self, rel_path: str, duration_sec: float = 5.0) -> None:
@@ -118,6 +129,18 @@ class SyncEngine:
         norm = SyncConfig.normalize_rel_path(rel_path)
         with self._suppressed_lock:
             self._suppressed_paths.pop(norm, None)
+
+    def suppress_local_subtree(self, rel_path: str, duration_sec: float = 5.0) -> None:
+        norm = SyncConfig.normalize_rel_path(rel_path)
+        now = time.monotonic()
+        with self._suppressed_lock:
+            self._prune_expired_suppressions_locked(now)
+            self._suppressed_subtrees[norm] = now + duration_sec
+
+    def unsuppress_local_subtree(self, rel_path: str) -> None:
+        norm = SyncConfig.normalize_rel_path(rel_path)
+        with self._suppressed_lock:
+            self._suppressed_subtrees.pop(norm, None)
 
     @contextlib.contextmanager
     def active_local_suppression(
@@ -156,12 +179,23 @@ class SyncEngine:
             if self._active_suppressed_counts.get(norm, 0) > 0:
                 return True
             expiry = self._suppressed_paths.get(norm)
-            if expiry is None:
-                return False
-            if now > expiry:
+            if expiry is not None:
+                if now <= expiry:
+                    return True
                 del self._suppressed_paths[norm]
-                return False
-            return True
+            if self._suppressed_subtrees:
+                expired_subtrees: list[str] = []
+                matched = False
+                for prefix, sub_expiry in self._suppressed_subtrees.items():
+                    if now > sub_expiry:
+                        expired_subtrees.append(prefix)
+                    elif prefix == "/" or norm == prefix or norm.startswith(prefix + "/"):
+                        matched = True
+                for prefix in expired_subtrees:
+                    del self._suppressed_subtrees[prefix]
+                if matched:
+                    return True
+            return False
 
     def _is_symlink_or_inside_symlink(self, local_path: Path) -> bool:
         """Returns True if local_path itself or any component strictly below local_dir is a symlink."""
@@ -308,6 +342,7 @@ class SyncEngine:
             self._remote_walk_uploaded_parents = set()
             self._pending_remote_deletions = []
             self._deferred_dir_upserts = {}
+            self._remote_moved_old_paths = set()
             self._batch_had_precondition_failure = False
             try:
                 _has_deferred, has_walk_errors = self._sync_remote_directory("/")
@@ -333,6 +368,7 @@ class SyncEngine:
                             while anc is not None:
                                 failed_deletion_ancestors.add(anc)
                                 anc = StateDB.parent_of(anc)
+                if self._deferred_dir_upserts:
                     for rel_dir in sorted(
                         self._deferred_dir_upserts.keys(),
                         key=lambda p: (-p.count("/"), p),
@@ -359,6 +395,7 @@ class SyncEngine:
                 self._remote_walk_uploaded_parents = None
                 self._pending_remote_deletions = None
                 self._deferred_dir_upserts = None
+                self._remote_moved_old_paths = None
                 self._batch_had_precondition_failure = False
             self.stats.last_sync_timestamp = time.time()
             return True
@@ -438,6 +475,12 @@ class SyncEngine:
                         child.rel_path,
                     )
                     continue
+                if stored is None and child.file_id:
+                    moved_dir_etag_matched = self._try_apply_remote_dir_move(child, child_local_dir)
+                    if moved_dir_etag_matched:
+                        self.stats.pruned_unchanged_dirs += 1
+                        continue
+                    stored = self.state.get(child.rel_path)
                 if (
                     stored is not None
                     and stored.is_dir
@@ -482,6 +525,11 @@ class SyncEngine:
         for stored_path, stored_entry in stored_children.items():
             if stored_path in seen_remote_paths or self.config.is_ignored(stored_path):
                 continue
+            if (
+                self._remote_moved_old_paths is not None
+                and stored_path in self._remote_moved_old_paths
+            ) or self.state.get(stored_path) is None:
+                continue
             if self._pending_remote_deletions is not None:
                 self._pending_remote_deletions.append(stored_entry)
                 has_deferred_deletions = True
@@ -515,6 +563,185 @@ class SyncEngine:
                 )
         return has_deferred_deletions, has_child_errors
 
+    @staticmethod
+    def _is_same_file(path_a: Path, path_b: Path) -> bool:
+        try:
+            return os.path.samefile(path_a, path_b)
+        except OSError:
+            return False
+
+    def _confirm_remote_path_absent_for_move(self, old_rel: str) -> bool:
+        """Checks whether old_rel is gone on the remote server (already pending deletion or 404 on Depth:0)."""
+        if self._pending_remote_deletions is not None:
+            for pending in self._pending_remote_deletions:
+                if pending.rel_path == old_rel or old_rel.startswith(pending.rel_path + "/"):
+                    return True
+        return self.client.propfind_depth0(old_rel) is None
+
+    def _consume_pending_remote_deletion(self, old_rel: str, *, is_dir: bool) -> None:
+        if self._remote_moved_old_paths is not None:
+            self._remote_moved_old_paths.add(old_rel)
+        if self._pending_remote_deletions is not None:
+            if is_dir:
+                self._pending_remote_deletions[:] = [
+                    e
+                    for e in self._pending_remote_deletions
+                    if e.rel_path != old_rel and not e.rel_path.startswith(old_rel + "/")
+                ]
+            else:
+                self._pending_remote_deletions[:] = [
+                    e for e in self._pending_remote_deletions if e.rel_path != old_rel
+                ]
+
+    def _try_apply_remote_dir_move(self, remote_dir: RemoteItem, target_local_dir: Path) -> bool:
+        """
+        Detects a remote directory rename/move via oc:id and renames it locally instead of
+        deleting and re-downloading all files inside. Returns True if moved AND ETag matches
+        (allowing the caller to prune the entire moved subtree).
+        """
+        if not remote_dir.file_id or remote_dir.rel_path == "/":
+            return False
+        candidates = [
+            c
+            for c in self.state.get_by_file_id(remote_dir.file_id)
+            if c.is_dir
+            and c.rel_path != remote_dir.rel_path
+            and c.rel_path != "/"
+            and not remote_dir.rel_path.startswith(c.rel_path + "/")
+            and not c.rel_path.startswith(remote_dir.rel_path + "/")
+        ]
+        if len(candidates) != 1:
+            return False
+        old_entry = candidates[0]
+        old_local_dir = self.local_path_for(old_entry.rel_path)
+        if (
+            self._is_symlink_or_inside_symlink(old_local_dir)
+            or self._is_symlink_or_inside_symlink(target_local_dir)
+            or not old_local_dir.is_dir()
+        ):
+            return False
+        if target_local_dir.exists() and not self._is_same_file(old_local_dir, target_local_dir):
+            return False
+        if not self._confirm_remote_path_absent_for_move(old_entry.rel_path):
+            return False
+
+        self.suppress_local_subtree(old_entry.rel_path)
+        self.suppress_local_subtree(remote_dir.rel_path)
+        try:
+            target_local_dir.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(old_local_dir, target_local_dir)
+        except OSError as exc:
+            self.unsuppress_local_subtree(old_entry.rel_path)
+            self.unsuppress_local_subtree(remote_dir.rel_path)
+            logger.debug(
+                "Local rename optimization skipped for directory %s -> %s (%s); falling back.",
+                old_entry.rel_path,
+                remote_dir.rel_path,
+                exc,
+            )
+            return False
+
+        new_mtime = target_local_dir.stat().st_mtime if target_local_dir.exists() else 0.0
+        etag_matched = bool(
+            old_entry.remote_etag and remote_dir.etag and old_entry.remote_etag == remote_dir.etag
+        )
+        self.state.rename_subtree(
+            old_entry.rel_path,
+            remote_dir.rel_path,
+            new_etag=remote_dir.etag if etag_matched else None,
+            new_mtime=new_mtime,
+        )
+        self._consume_pending_remote_deletion(old_entry.rel_path, is_dir=True)
+        self.stats.files_moved_locally += 1
+        logger.info(
+            "Applied remote directory move locally (0 downloads): %s -> %s",
+            old_entry.rel_path,
+            remote_dir.rel_path,
+        )
+        return etag_matched
+
+    def _try_apply_remote_file_move(self, remote_item: RemoteItem, local_target: Path) -> bool:
+        """
+        Detects a remote file rename/move via oc:id and moves the local file in place
+        without re-downloading when content is verified unchanged.
+        """
+        if not remote_item.file_id or remote_item.is_dir:
+            return False
+        candidates = [
+            c
+            for c in self.state.get_by_file_id(remote_item.file_id)
+            if not c.is_dir and c.rel_path != remote_item.rel_path
+        ]
+        if len(candidates) != 1:
+            return False
+        old_entry = candidates[0]
+        old_local = self.local_path_for(old_entry.rel_path)
+        if (
+            self._is_symlink_or_inside_symlink(old_local)
+            or self._is_symlink_or_inside_symlink(local_target)
+            or not old_local.exists()
+            or not old_local.is_file()
+        ):
+            return False
+        if local_target.exists() and not self._is_same_file(old_local, local_target):
+            return False
+
+        try:
+            old_stat = old_local.stat()
+        except OSError:
+            return False
+        if self._is_locally_modified(old_stat.st_mtime, old_stat.st_size, old_entry):
+            return False
+
+        size_known = remote_item.size_known or remote_item.size > 0
+        if size_known and old_stat.st_size != remote_item.size:
+            return False
+
+        content_verified = False
+        if remote_item.etag and old_entry.remote_etag and remote_item.etag == old_entry.remote_etag:
+            content_verified = True
+        elif remote_item.checksum:
+            content_verified = (
+                self._local_file_matches_remote_checksum(old_local, remote_item.checksum) is True
+            )
+        if not content_verified:
+            return False
+
+        if not self._confirm_remote_path_absent_for_move(old_entry.rel_path):
+            return False
+
+        self.suppress_local_path(old_entry.rel_path)
+        self.suppress_local_path(remote_item.rel_path)
+        try:
+            local_target.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(old_local, local_target)
+        except OSError as exc:
+            self.unsuppress_local_path(old_entry.rel_path)
+            self.unsuppress_local_path(remote_item.rel_path)
+            logger.debug(
+                "Local rename optimization skipped for file %s -> %s (%s); falling back to download.",
+                old_entry.rel_path,
+                remote_item.rel_path,
+                exc,
+            )
+            return False
+
+        new_stat = local_target.stat()
+        self.state.rename_subtree(
+            old_entry.rel_path,
+            remote_item.rel_path,
+            new_etag=remote_item.etag,
+            new_mtime=new_stat.st_mtime,
+        )
+        self._consume_pending_remote_deletion(old_entry.rel_path, is_dir=False)
+        self.stats.files_moved_locally += 1
+        logger.info(
+            "Applied remote file move locally (0 downloads): %s -> %s",
+            old_entry.rel_path,
+            remote_item.rel_path,
+        )
+        return True
+
     def _reconcile_remote_file(
         self, remote_item: RemoteItem, stored: SyncEntry | None
     ) -> None:
@@ -525,6 +752,9 @@ class SyncEngine:
                 remote_item.rel_path,
             )
             return
+        if stored is None and remote_item.file_id:
+            if self._try_apply_remote_file_move(remote_item, local_file):
+                return
         if local_file.exists() and local_file.is_dir():
             self.suppress_local_path(remote_item.rel_path)
             shutil.rmtree(local_file, ignore_errors=True)
@@ -966,9 +1196,14 @@ class SyncEngine:
         self.stats.remote_deletes_applied_locally += 1
         logger.info("Deleted local path (removed on remote): %s", stored.rel_path)
 
-    def sync_local_paths(self, rel_paths: set[str] | list[str]) -> int:
+    def sync_local_paths(
+        self,
+        rel_paths: set[str] | list[str],
+        *,
+        moves: list[tuple[str, str]] | None = None,
+    ) -> int:
         """
-        Pushes a set of debounced local paths (from inotify) to ownCloud
+        Pushes a set of debounced local paths and paired renames/moves (from inotify) to ownCloud
         and refreshes ancestor folder ETags so no redundant tree crawl occurs.
         """
         with self._sync_lock:
@@ -983,21 +1218,213 @@ class SyncEngine:
                         "Skipping local path push because remote root '/' has not been synced yet."
                     )
                     return 0
-            normalized = sorted(
-                {
-                    SyncConfig.normalize_rel_path(p)
-                    for p in rel_paths
-                    if p and not self.config.is_ignored(p)
-                },
-                key=lambda p: (p.count("/"), p),
+
+            normalized_moves: list[tuple[str, str]] = []
+            seen_moves: set[tuple[str, str]] = set()
+            for raw_src, raw_dst in moves or ():
+                if not raw_src or not raw_dst:
+                    continue
+                src_norm = SyncConfig.normalize_rel_path(raw_src)
+                dst_norm = SyncConfig.normalize_rel_path(raw_dst)
+                pair = (src_norm, dst_norm)
+                if pair not in seen_moves:
+                    seen_moves.add(pair)
+                    normalized_moves.append(pair)
+            normalized_moves.sort(
+                key=lambda pair: (pair[0].count("/"), pair[1].count("/"), pair[0], pair[1])
             )
-            if not normalized:
+
+            path_set = {
+                SyncConfig.normalize_rel_path(p)
+                for p in rel_paths
+                if p and not self.config.is_ignored(p)
+            }
+            if not path_set and not normalized_moves:
                 return 0
 
             affected_parents: set[str] = set()
             actions_taken = 0
+            moved_src_paths: set[str] = set()
+            moved_dir_dsts: set[str] = set()
+            fallback_move_dst_for_src: dict[str, str] = {}
             self._batch_had_precondition_failure = False
             try:
+                for move_idx in range(len(normalized_moves)):
+                    src_rel, dst_rel = normalized_moves[move_idx]
+                    src_ignored = src_rel == "/" or self.config.is_ignored(src_rel)
+                    dst_ignored = dst_rel == "/" or self.config.is_ignored(dst_rel)
+                    if src_ignored or dst_ignored:
+                        if not src_ignored:
+                            path_set.add(src_rel)
+                        if not dst_ignored:
+                            path_set.add(dst_rel)
+                        continue
+                    if (
+                        src_rel == dst_rel
+                        or self.is_local_path_suppressed(src_rel)
+                        or self.is_local_path_suppressed(dst_rel)
+                    ):
+                        continue
+                    if dst_rel.startswith(src_rel + "/") or src_rel.startswith(dst_rel + "/"):
+                        path_set.add(src_rel)
+                        path_set.add(dst_rel)
+                        continue
+
+                    local_src = self.local_path_for(src_rel)
+                    local_dst = self.local_path_for(dst_rel)
+                    if self._is_symlink_or_inside_symlink(local_src) or self._is_symlink_or_inside_symlink(local_dst):
+                        logger.debug("Skipping local symlink move: %s -> %s", src_rel, dst_rel)
+                        continue
+
+                    stored_src = self.state.get(src_rel)
+                    stored_dst = self.state.get(dst_rel)
+                    src_absent_or_same = (not local_src.exists()) or (
+                        local_dst.exists() and self._is_same_file(local_src, local_dst)
+                    )
+                    if (
+                        stored_src is None
+                        or stored_dst is not None
+                        or not src_absent_or_same
+                        or not local_dst.exists()
+                        or stored_src.is_dir != local_dst.is_dir()
+                    ):
+                        path_set.add(src_rel)
+                        path_set.add(dst_rel)
+                        continue
+
+                    try:
+                        dst_parent = StateDB.parent_of(dst_rel) or "/"
+                        src_parent = StateDB.parent_of(src_rel) or "/"
+                        self._ensure_remote_dir_chain(dst_parent, affected_parents)
+                        if_match = (
+                            stored_src.remote_etag
+                            if self.config.allows_remote_to_local and stored_src.remote_etag
+                            else None
+                        )
+                        try:
+                            new_etag = self.client.move(
+                                src_rel,
+                                dst_rel,
+                                overwrite=False,
+                                if_match=if_match,
+                            )
+                        except requests.HTTPError as move_exc:
+                            move_code = (
+                                move_exc.response.status_code
+                                if move_exc.response is not None
+                                else None
+                            )
+                            if move_code == 409 and dst_parent != "/":
+                                self._batch_had_precondition_failure = True
+                                self._invalidate_ancestor_dir_etags(src_rel)
+                                self._invalidate_ancestor_dir_etags(dst_rel)
+                                logger.warning(
+                                    "WebDAV MOVE %s -> %s returned HTTP 409 (missing remote parent %s); "
+                                    "recreating destination parent chain and retrying once.",
+                                    src_rel,
+                                    dst_rel,
+                                    dst_parent,
+                                )
+                                self._ensure_remote_dir_chain(dst_parent, affected_parents, force=True)
+                                self._invalidate_ancestor_dir_etags(dst_rel)
+                                new_etag = self.client.move(
+                                    src_rel,
+                                    dst_rel,
+                                    overwrite=False,
+                                    if_match=if_match,
+                                )
+                            else:
+                                raise
+                        self.state.rename_subtree(
+                            src_rel,
+                            dst_rel,
+                            new_etag=new_etag or None,
+                        )
+                        affected_parents.add(src_parent)
+                        affected_parents.add(dst_parent)
+                        moved_src_paths.discard(dst_rel)
+                        moved_src_paths.add(src_rel)
+                        if stored_src.is_dir:
+                            src_prefix = src_rel + "/"
+                            path_set = {
+                                (dst_rel + p[len(src_rel) :]) if p.startswith(src_prefix) else p
+                                for p in path_set
+                            }
+                            for next_idx in range(move_idx + 1, len(normalized_moves)):
+                                m_src, m_dst = normalized_moves[next_idx]
+                                if m_src.startswith(src_prefix):
+                                    m_src = dst_rel + m_src[len(src_rel) :]
+                                if m_dst.startswith(src_prefix):
+                                    m_dst = dst_rel + m_dst[len(src_rel) :]
+                                normalized_moves[next_idx] = (m_src, m_dst)
+                            moved_dir_dsts = {
+                                (dst_rel + d[len(src_rel) :]) if d.startswith(src_prefix) else d
+                                for d in moved_dir_dsts
+                            }
+                            moved_dir_dsts.add(dst_rel)
+                        path_set.add(dst_rel)
+                        self.stats.files_moved_remotely += 1
+                        actions_taken += 1
+                        logger.info("Moved remote path via WebDAV MOVE: %s -> %s", src_rel, dst_rel)
+                    except requests.HTTPError as exc:
+                        code = exc.response.status_code if exc.response is not None else None
+                        if code in (404, 405, 409, 412, 501):
+                            if code in (404, 409, 412):
+                                self._batch_had_precondition_failure = True
+                                self._invalidate_ancestor_dir_etags(src_rel)
+                                self._invalidate_ancestor_dir_etags(dst_rel)
+                            logger.warning(
+                                "WebDAV MOVE %s -> %s returned HTTP %s; falling back to upload/delete.",
+                                src_rel,
+                                dst_rel,
+                                code,
+                            )
+                            path_set.add(src_rel)
+                            path_set.add(dst_rel)
+                            fallback_move_dst_for_src[src_rel] = dst_rel
+                        elif self._is_isolatable_file_error(exc):
+                            self.stats.file_errors += 1
+                            logger.warning(
+                                "Skipping local move %s -> %s due to isolated error: %s",
+                                src_rel,
+                                dst_rel,
+                                self._format_isolated_file_error(exc),
+                            )
+                        else:
+                            raise
+                    except Exception as exc:
+                        if not self._is_isolatable_file_error(exc):
+                            raise
+                        self.stats.file_errors += 1
+                        logger.warning(
+                            "Skipping local move %s -> %s due to isolated error: %s",
+                            src_rel,
+                            dst_rel,
+                            self._format_isolated_file_error(exc),
+                        )
+
+                # Reconcile tracked descendants inside moved directories that were deleted locally
+                # before/alongside the directory rename so no stale zombies remain on remote.
+                for moved_dst in moved_dir_dsts:
+                    for entry in self.state.get_subtree(moved_dst):
+                        if (
+                            entry.rel_path == moved_dst
+                            or self.config.is_ignored(entry.rel_path)
+                            or self.is_local_path_suppressed(entry.rel_path)
+                        ):
+                            continue
+                        entry_local = self.local_path_for(entry.rel_path)
+                        if (
+                            not self._is_symlink_or_inside_symlink(entry_local)
+                            and not entry_local.exists()
+                        ):
+                            path_set.add(entry.rel_path)
+
+                normalized = sorted(
+                    (p for p in path_set if p not in moved_src_paths),
+                    key=lambda p: (0 if self.local_path_for(p).exists() else 1, p.count("/"), p),
+                )
+                failed_paths: set[str] = set()
                 for rel_path in normalized:
                     if rel_path == "/" or self.is_local_path_suppressed(rel_path):
                         continue
@@ -1015,7 +1442,10 @@ class SyncEngine:
                                     self._ensure_remote_dir_chain(rel_path, affected_parents)
                                     actions_taken += 1
                                 # Also scan inside newly created/moved local directory for files
+                                errors_before = self.stats.file_errors
                                 actions_taken += self._scan_local_subtree(rel_path, affected_parents)
+                                if self.stats.file_errors > errors_before:
+                                    failed_paths.add(rel_path)
                             elif local_target.is_file():
                                 stat = local_target.stat()
                                 if (
@@ -1041,6 +1471,22 @@ class SyncEngine:
                                 actions_taken += 1
                         else:
                             # Local path was deleted
+                            failed_dst = next(
+                                (
+                                    f_dst
+                                    for f_src, f_dst in fallback_move_dst_for_src.items()
+                                    if f_dst in failed_paths
+                                    and (rel_path == f_src or rel_path.startswith(f_src + "/"))
+                                ),
+                                None,
+                            )
+                            if failed_dst is not None:
+                                logger.warning(
+                                    "Preserving remote source %s because fallback upload/create of %s failed.",
+                                    rel_path,
+                                    failed_dst,
+                                )
+                                continue
                             if stored is not None:
                                 deleted_cleanly = self._delete_remote_for_local_removal(
                                     rel_path, stored, local_target, reason="removed locally"
@@ -1052,6 +1498,7 @@ class SyncEngine:
                     except Exception as exc:
                         if not self._is_isolatable_file_error(exc):
                             raise
+                        failed_paths.add(rel_path)
                         self.stats.file_errors += 1
                         logger.warning(
                             "Skipping local path %s due to isolated error: %s",
@@ -1237,7 +1684,19 @@ class SyncEngine:
             curr = f"{curr}/{part}"
             stored = self.state.get(curr)
             if force or stored is None or not stored.is_dir:
-                etag = self.client.mkcol(curr)
+                try:
+                    etag = self.client.mkcol(curr)
+                except requests.HTTPError as exc:
+                    code = exc.response.status_code if exc.response is not None else None
+                    curr_parent = StateDB.parent_of(curr)
+                    if code == 409 and not force and curr_parent and curr_parent != "/":
+                        self._batch_had_precondition_failure = True
+                        self._invalidate_ancestor_dir_etags(curr)
+                        self._ensure_remote_dir_chain(curr_parent, affected_parents, force=True)
+                        self._invalidate_ancestor_dir_etags(curr)
+                        etag = self.client.mkcol(curr)
+                    else:
+                        raise
                 local_d = self.local_path_for(curr)
                 mtime = local_d.stat().st_mtime if local_d.exists() else 0.0
                 self.state.upsert(

@@ -59,9 +59,12 @@ class _DebounceHandler(FileSystemEventHandler):
         if event.event_type in ("opened", "closed_no_write"):
             return
         src = getattr(event, "src_path", None)
+        dest = getattr(event, "dest_path", None)
+        if getattr(event, "event_type", None) == "moved" and src and dest:
+            self._watcher.record_fs_move(Path(os_fsdecode(src)), Path(os_fsdecode(dest)))
+            return
         if src:
             self._watcher.record_fs_path(Path(os_fsdecode(src)))
-        dest = getattr(event, "dest_path", None)
         if dest:
             self._watcher.record_fs_path(Path(os_fsdecode(dest)))
 
@@ -88,7 +91,11 @@ def os_fsdecode(val: str | bytes) -> str:
     return str(val)
 
 
+_ACTIVE_WATCHERS_LOCK = threading.Lock()
+_ACTIVE_WATCHERS: list[LocalSyncWatcher] = []
 _ACTIVE_ENGINE_REF: list[SyncEngine] = []
+_LAST_INOTIFY_LIMIT_WARN: float = float("-inf")
+_IN_Q_OVERFLOW_MASK = 0x00004000
 
 
 class LocalSyncWatcher:
@@ -102,6 +109,7 @@ class LocalSyncWatcher:
         error_formatter: Callable[[Exception], str] | None = None,
         retry_initial_backoff_sec: float | None = None,
         retry_max_backoff_sec: float = 300.0,
+        periodic_reconcile_interval_sec: float = 0.0,
     ) -> None:
         self.engine = engine
         self.debounce_sec = debounce_sec
@@ -116,10 +124,13 @@ class LocalSyncWatcher:
             retry_max_backoff_sec,
             self._retry_initial_backoff_sec,
         )
+        self._periodic_reconcile_interval_sec = max(0.0, float(periodic_reconcile_interval_sec))
 
         self._lock = threading.Lock()
         self._pending: dict[str, float] = {}
+        self._pending_moves: dict[str, tuple[str, float]] = {}
         self._overflow_last_seen: float | None = None
+        self._last_periodic_reconcile: float = time.monotonic()
         self._consecutive_failures: int = 0
         self._retry_not_before: float = 0.0
         self._remote_error_active: bool = False
@@ -129,46 +140,148 @@ class LocalSyncWatcher:
         self._worker_thread: threading.Thread | None = None
         self._overflow_handler = _InotifyOverflowLogHandler(self)
 
+    @staticmethod
+    def _should_skip_inotify_watch(path: bytes) -> bool:
+        """Returns True if path should be excluded from Linux kernel inotify watches."""
+        with _ACTIVE_WATCHERS_LOCK:
+            engines = [w.engine for w in _ACTIVE_WATCHERS]
+            if not engines and _ACTIVE_ENGINE_REF:
+                engines = list(_ACTIVE_ENGINE_REF)
+        if not engines:
+            return False
+        decoded = Path(os_fsdecode(path))
+        for engine in reversed(engines):
+            if engine._is_symlink_or_inside_symlink(decoded):
+                return True
+            rel = engine.rel_path_for(decoded)
+            if rel is not None:
+                if rel != "/" and engine.config.is_ignored(rel):
+                    return True
+                return False
+        return False
+
+    @staticmethod
+    def _warn_inotify_watch_limit(exc: OSError) -> None:
+        global _LAST_INOTIFY_LIMIT_WARN
+        now = time.monotonic()
+        with _ACTIVE_WATCHERS_LOCK:
+            if now - _LAST_INOTIFY_LIMIT_WARN < 60.0:
+                return
+            _LAST_INOTIFY_LIMIT_WARN = now
+        logger.warning(
+            "Linux inotify watch limit reached (%s). Some subdirectories may not receive real-time "
+            "events; increase fs.inotify.max_user_watches (e.g., sysctl -w fs.inotify.max_user_watches=524288) "
+            "or configure SYNC_LOCAL_RECONCILE_INTERVAL_SEC.",
+            exc.strerror or errno.errorcode.get(exc.errno or 0, str(exc)),
+        )
+
     def _install_inotify_ignore_pruner(self) -> None:
         """
-        On Linux, patches watchdog's Inotify._add_dir_watch so os.walk prunes
-        Synology ignored directories (@eaDir, #recycle, @tmp, .space) instead of
-        registering thousands of kernel inotify watches on thumbnail subfolders.
+        On Linux, patches watchdog's Inotify._add_dir_watch, _add_watch, and _parse_event_buffer so:
+        1. Both startup scans and runtime mkdir events skip ignored directories (@eaDir, #recycle,
+           @tmp, .space) and symlinks instead of consuming kernel watches.
+        2. Kernel watch-limit exhaustion (ENOSPC / EMFILE) emits an actionable WARNING.
+        3. Watchdog 6.x silent IN_Q_OVERFLOW events still trigger local reconciliation.
         """
-        _ACTIVE_ENGINE_REF.clear()
-        _ACTIVE_ENGINE_REF.append(self.engine)
+        with _ACTIVE_WATCHERS_LOCK:
+            if self not in _ACTIVE_WATCHERS:
+                _ACTIVE_WATCHERS.append(self)
+            if self.engine in _ACTIVE_ENGINE_REF:
+                _ACTIVE_ENGINE_REF.remove(self.engine)
+            _ACTIVE_ENGINE_REF.append(self.engine)
         try:
-            from watchdog.observers.inotify_c import Inotify
+            from watchdog.observers import inotify_c
+            Inotify = inotify_c.Inotify
         except Exception:
             return
 
         if getattr(Inotify, "_owncloud_sync_patched", False):
             return
 
+        orig_add_watch = Inotify._add_watch
+
+        if hasattr(inotify_c, "os"):
+            real_inotify_os = inotify_c.os
+
+            class _FilteredOsProxy:
+                """Module proxy for watchdog.observers.inotify_c.os that prunes ignored/symlinked dirs in os.walk()."""
+
+                def __init__(self, target_os: object) -> None:
+                    self._target_os = target_os
+
+                def walk(self, top, *args, **kwargs):
+                    for root, dirnames, filenames in self._target_os.walk(top, *args, **kwargs):  # type: ignore[attr-defined]
+                        kept: list = []
+                        for dirname in dirnames:
+                            full_path = os.path.join(root, dirname)
+                            if os.path.islink(full_path) or LocalSyncWatcher._should_skip_inotify_watch(full_path):
+                                continue
+                            kept.append(dirname)
+                        dirnames[:] = kept
+                        yield root, dirnames, filenames
+
+                def __getattr__(self, name: str):
+                    return getattr(self._target_os, name)
+
+            inotify_c.os = _FilteredOsProxy(real_inotify_os)  # type: ignore[assignment]
+
+        def _filtered_add_watch(inotify_self: Inotify, path: bytes, mask: int) -> int:
+            if LocalSyncWatcher._should_skip_inotify_watch(path):
+                raise OSError(errno.EACCES, "Ignored path skipped by owncloud-sync", path)
+            try:
+                return orig_add_watch(inotify_self, path, mask)
+            except OSError as exc:
+                if exc.errno in (errno.ENOSPC, errno.EMFILE):
+                    LocalSyncWatcher._warn_inotify_watch_limit(exc)
+                raise
+
         def _filtered_add_dir_watch(inotify_self: Inotify, path: bytes, mask: int, *, recursive: bool) -> None:
             if not os.path.isdir(path):
                 raise OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
             inotify_self._add_watch(path, mask)
             if recursive:
-                active_engine = _ACTIVE_ENGINE_REF[-1] if _ACTIVE_ENGINE_REF else None
+                limit_hit = False
                 for root, dirnames, _ in os.walk(path):
+                    if limit_hit:
+                        dirnames[:] = []
+                        break
                     kept_dirs: list[bytes] = []
                     for dirname in dirnames:
                         full_path = os.path.join(root, dirname)
-                        if os.path.islink(full_path):
+                        if os.path.islink(full_path) or LocalSyncWatcher._should_skip_inotify_watch(full_path):
                             continue
-                        if active_engine is not None:
-                            rel = active_engine.rel_path_for(Path(os_fsdecode(full_path)))
-                            if rel and active_engine.config.is_ignored(rel):
-                                continue
                         kept_dirs.append(dirname)
                         try:
                             inotify_self._add_watch(full_path, mask)
-                        except OSError:
+                        except OSError as exc:
+                            if exc.errno in (errno.ENOSPC, errno.EMFILE):
+                                limit_hit = True
+                                break
                             continue
-                    dirnames[:] = kept_dirs
+                    dirnames[:] = [] if limit_hit else kept_dirs
 
+        Inotify._add_watch = _filtered_add_watch  # type: ignore[method-assign]
         Inotify._add_dir_watch = _filtered_add_dir_watch  # type: ignore[method-assign]
+
+        if hasattr(Inotify, "_parse_event_buffer"):
+            orig_parse = Inotify._parse_event_buffer
+
+            def _wrapped_parse_event_buffer(event_buffer: bytes):
+                overflow_seen = False
+                for wd, mask, cookie, name in orig_parse(event_buffer):
+                    if (mask & _IN_Q_OVERFLOW_MASK) and not overflow_seen:
+                        overflow_seen = True
+                        logger.warning(
+                            "Linux inotify event queue overflowed (IN_Q_OVERFLOW); scheduling local reconciliation."
+                        )
+                        with _ACTIVE_WATCHERS_LOCK:
+                            active = list(_ACTIVE_WATCHERS)
+                        for watcher_inst in active:
+                            watcher_inst.record_overflow()
+                    yield wd, mask, cookie, name
+
+            Inotify._parse_event_buffer = staticmethod(_wrapped_parse_event_buffer)  # type: ignore[method-assign]
+
         Inotify._owncloud_sync_patched = True  # type: ignore[attr-defined]
 
     def record_fs_path(self, local_path: Path) -> None:
@@ -182,8 +295,60 @@ class LocalSyncWatcher:
         if self.engine.is_local_path_suppressed(rel_path):
             return
 
+        now = time.monotonic()
         with self._lock:
-            self._pending[rel_path] = time.monotonic()
+            self._pending[rel_path] = now
+            if rel_path in self._pending_moves:
+                src_rel, _ = self._pending_moves[rel_path]
+                self._pending_moves[rel_path] = (src_rel, now)
+        self._wake_event.set()
+
+    def record_fs_move(self, src_local: Path, dest_local: Path) -> None:
+        """Records a paired filesystem rename/move so SyncEngine can issue WebDAV MOVE."""
+        if not self.engine.config.allows_local_to_remote:
+            return
+        src_rel = self.engine.rel_path_for(src_local)
+        dst_rel = self.engine.rel_path_for(dest_local)
+
+        src_valid = bool(
+            src_rel
+            and src_rel != "/"
+            and not self.engine.config.is_ignored(src_rel)
+            and not self.engine.is_local_path_suppressed(src_rel)
+        )
+        dst_valid = bool(
+            dst_rel
+            and dst_rel != "/"
+            and not self.engine.config.is_ignored(dst_rel)
+            and not self.engine.is_local_path_suppressed(dst_rel)
+        )
+        if not src_valid and not dst_valid:
+            return
+        if not src_valid:
+            self.record_fs_path(dest_local)
+            return
+        if not dst_valid:
+            self.record_fs_path(src_local)
+            return
+        assert src_rel is not None and dst_rel is not None
+        if src_rel == dst_rel:
+            self.record_fs_path(dest_local)
+            return
+
+        now = time.monotonic()
+        with self._lock:
+            prev_move = self._pending_moves.pop(src_rel, None)
+            effective_src = prev_move[0] if prev_move is not None else src_rel
+            if effective_src == dst_rel:
+                # Chained move returned to its original path (A -> B -> A)
+                self._pending[dst_rel] = now
+                self._pending.pop(src_rel, None)
+            else:
+                existing_target = self._pending_moves.get(dst_rel)
+                if existing_target is not None and existing_target[0] != effective_src:
+                    self._pending[existing_target[0]] = now
+                self._pending_moves[dst_rel] = (effective_src, now)
+                self._pending.pop(src_rel, None)
         self._wake_event.set()
 
     def record_overflow(self) -> None:
@@ -232,6 +397,11 @@ class LocalSyncWatcher:
         self._stop_event.set()
         self._wake_event.set()
         logging.getLogger("watchdog.observers").removeHandler(self._overflow_handler)
+        with _ACTIVE_WATCHERS_LOCK:
+            if self in _ACTIVE_WATCHERS:
+                _ACTIVE_WATCHERS.remove(self)
+            if self.engine in _ACTIVE_ENGINE_REF:
+                _ACTIVE_ENGINE_REF.remove(self.engine)
         if self._observer is not None:
             self._observer.stop()
             self._observer.join(timeout=5)
@@ -240,11 +410,35 @@ class LocalSyncWatcher:
             self._worker_thread.join(timeout=5)
             self._worker_thread = None
 
+    @property
+    def is_alive(self) -> bool:
+        """Returns True if the filesystem observer, its emitters/inotify buffer, and debounce worker are alive."""
+        if (
+            self._stop_event.is_set()
+            or self._observer is None
+            or not self._observer.is_alive()
+            or self._worker_thread is None
+            or not self._worker_thread.is_alive()
+        ):
+            return False
+        emitters = getattr(self._observer, "_emitters", None)
+        if isinstance(emitters, (set, frozenset, list, tuple)):
+            for emitter in list(emitters):
+                is_emitter_alive = getattr(emitter, "is_alive", None)
+                if callable(is_emitter_alive) and not is_emitter_alive():
+                    return False
+                inotify_buf = getattr(emitter, "_inotify", None)
+                if inotify_buf is not None:
+                    is_buf_alive = getattr(inotify_buf, "is_alive", None)
+                    if callable(is_buf_alive) and not is_buf_alive():
+                        return False
+        return True
+
     @staticmethod
     def _sanitize_request_error(exc: Exception) -> str:
         """Strips 'for/with url: ...' suffixes and redacts full URLs from request error strings."""
         text = re.sub(r"\s+(?:for|with)\s+url:\s+\S+", "", str(exc), flags=re.IGNORECASE)
-        text = re.sub(r"https?://[^\s'\")]+", "<redacted-url>", text)
+        text = re.sub(r"(?:https?|wss?)://[^\s'\")]+", "<redacted-url>", text, flags=re.IGNORECASE)
         return text.strip()
 
     def _format_request_error(self, exc: requests.RequestException) -> str:
@@ -354,7 +548,7 @@ class LocalSyncWatcher:
         with self._lock:
             self._consecutive_failures = 0
             self._retry_not_before = 0.0
-            has_pending = bool(self._pending or self._overflow_last_seen is not None)
+            has_pending = bool(self._pending or self._pending_moves or self._overflow_last_seen is not None)
             if not has_pending:
                 self._remote_error_active = False
         if has_pending:
@@ -363,7 +557,14 @@ class LocalSyncWatcher:
     def has_pending_events(self) -> bool:
         """Returns True if there are buffered local filesystem events or an overflow pending flush."""
         with self._lock:
-            return bool(self._pending or self._overflow_last_seen is not None)
+            return bool(self._pending or self._pending_moves or self._overflow_last_seen is not None)
+
+    def pending_event_count(self) -> int:
+        """Returns the number of pending debounced paths/moves (plus 1 if an overflow reconcile is queued)."""
+        with self._lock:
+            return len(self._pending) + len(self._pending_moves) + (
+                1 if self._overflow_last_seen is not None else 0
+            )
 
     def flush_now(self) -> int:
         """Immediately flushes all pending local filesystem events (useful for testing/shutdown)."""
@@ -372,11 +573,16 @@ class LocalSyncWatcher:
         with self._lock:
             ready = set(self._pending.keys())
             self._pending.clear()
+            moves = [(src, dst) for dst, (src, _ts) in self._pending_moves.items()]
+            self._pending_moves.clear()
             overflow = self._overflow_last_seen is not None
             self._overflow_last_seen = None
         actions = 0
-        if ready:
-            actions += self.engine.sync_local_paths(ready)
+        if ready or moves:
+            if moves:
+                actions += self.engine.sync_local_paths(ready, moves=moves)
+            else:
+                actions += self.engine.sync_local_paths(ready)
         if overflow:
             logger.info("Reconciling local folder after inotify queue overflow...")
             actions += self.engine.reconcile_local_untracked()
@@ -388,6 +594,8 @@ class LocalSyncWatcher:
             with self._lock:
                 remaining = self._retry_not_before - time.monotonic()
             wait_timeout = max(0.05, remaining) if 0.0 < remaining < 0.5 else 0.5
+            if 0.0 < self._periodic_reconcile_interval_sec < wait_timeout:
+                wait_timeout = max(0.05, self._periodic_reconcile_interval_sec)
             self._wake_event.wait(timeout=wait_timeout)
             self._wake_event.clear()
             if self._stop_event.is_set():
@@ -395,7 +603,9 @@ class LocalSyncWatcher:
 
             now = time.monotonic()
             ready_paths: set[str] = set()
+            ready_moves: list[tuple[str, str]] = []
             run_overflow_reconcile = False
+            run_periodic_reconcile = False
             with self._lock:
                 if now < self._retry_not_before:
                     continue
@@ -403,16 +613,34 @@ class LocalSyncWatcher:
                     if now - last_seen >= self.debounce_sec:
                         ready_paths.add(rel_path)
                         del self._pending[rel_path]
+                for dst_rel, (src_rel, last_seen) in list(self._pending_moves.items()):
+                    if now - last_seen >= self.debounce_sec:
+                        ready_moves.append((src_rel, dst_rel))
+                        del self._pending_moves[dst_rel]
                 if (
                     self._overflow_last_seen is not None
                     and now - self._overflow_last_seen >= self.debounce_sec
                 ):
                     run_overflow_reconcile = True
                     self._overflow_last_seen = None
+                if (
+                    self._periodic_reconcile_interval_sec > 0
+                    and not run_overflow_reconcile
+                    and not ready_paths
+                    and not ready_moves
+                    and not self._pending
+                    and not self._pending_moves
+                    and self._overflow_last_seen is None
+                    and now - self._last_periodic_reconcile >= self._periodic_reconcile_interval_sec
+                ):
+                    run_periodic_reconcile = True
 
-            if ready_paths:
+            if ready_paths or ready_moves:
                 try:
-                    self.engine.sync_local_paths(ready_paths)
+                    if ready_moves:
+                        self.engine.sync_local_paths(ready_paths, moves=ready_moves)
+                    else:
+                        self.engine.sync_local_paths(ready_paths)
                     self._record_retry_success()
                 except requests.RequestException as exc:
                     self._log_retry_failure(
@@ -424,6 +652,8 @@ class LocalSyncWatcher:
                     with self._lock:
                         for rel_path in ready_paths:
                             self._pending.setdefault(rel_path, retry_ts)
+                        for src_rel, dst_rel in ready_moves:
+                            self._pending_moves.setdefault(dst_rel, (src_rel, retry_ts))
                     if self.on_error:
                         self.on_error(exc)
                 except Exception as exc:
@@ -443,6 +673,7 @@ class LocalSyncWatcher:
                         )
                         self.engine.reconcile_local_untracked()
                         self.engine.stats.inotify_overflow_recoveries += 1
+                        self._last_periodic_reconcile = time.monotonic()
                         self._record_retry_success()
                     except requests.RequestException as exc:
                         self._log_retry_failure(
@@ -457,5 +688,32 @@ class LocalSyncWatcher:
                             self.on_error(exc)
                     except Exception as exc:
                         logger.exception("Error during inotify overflow reconciliation: %s", exc)
+                        if self.on_error:
+                            self.on_error(exc)
+            elif run_periodic_reconcile:
+                with self._lock:
+                    in_backoff = time.monotonic() < self._retry_not_before
+                    has_unsettled = bool(
+                        self._pending
+                        or self._pending_moves
+                        or self._overflow_last_seen is not None
+                    )
+                if not in_backoff and not has_unsettled and self.engine.config.allows_local_to_remote:
+                    try:
+                        logger.debug("Running periodic local reconciliation scan...")
+                        self.engine.reconcile_local_untracked()
+                        self._last_periodic_reconcile = time.monotonic()
+                        self._record_retry_success()
+                    except requests.RequestException as exc:
+                        self._log_retry_failure(
+                            exc,
+                            first_warning_prefix="Error during periodic local reconciliation (will retry)",
+                            debug_prefix="Still unable to run periodic local reconciliation",
+                        )
+                        if self.on_error:
+                            self.on_error(exc)
+                    except Exception as exc:
+                        self._last_periodic_reconcile = time.monotonic()
+                        logger.exception("Error during periodic local reconciliation: %s", exc)
                         if self.on_error:
                             self.on_error(exc)

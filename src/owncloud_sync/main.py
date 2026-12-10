@@ -78,12 +78,15 @@ class SyncDaemon:
             self.engine,
             debounce_sec=config.local_debounce_sec,
             error_formatter=self._format_network_error,
+            periodic_reconcile_interval_sec=config.local_reconcile_interval_sec,
         )
         self._remote_wake_event = _SignalSafeEvent()
         self._stop_event = _SignalSafeEvent()
         self._push_listener: ServerPushListener | None = None
         self._http_server: WebhookAndHealthServer | None = None
         self._remote_connected: bool = True
+        self._last_error: str | None = None
+        self._watcher_started: bool = False
         self._initial_local_reconcile_done: bool = False
         self._capabilities: ServerCapabilities = ServerCapabilities()
         self._discovery_completed: bool = False
@@ -102,19 +105,30 @@ class SyncDaemon:
     @staticmethod
     def _extract_safe_host(url: str) -> str:
         """Extracts hostname[:port] from a URL while stripping any embedded user:password@ credentials."""
-        parsed = urlparse(url)
-        if parsed.hostname:
-            return f"{parsed.hostname}:{parsed.port}" if parsed.port else parsed.hostname
-        return url.rsplit("@", 1)[-1].split("/", 1)[0]
+        try:
+            parsed = urlparse(url)
+            if parsed.hostname:
+                host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+                try:
+                    port = parsed.port
+                except ValueError:
+                    port = None
+                return f"{host}:{port}" if port else host
+        except ValueError:
+            pass
+        without_scheme = re.sub(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", "", url)
+        authority = re.split(r"[/?#]", without_scheme, maxsplit=1)[0]
+        return authority.rsplit("@", 1)[-1] or "<redacted-url>"
 
     @staticmethod
     def _sanitize_error_text(text: str) -> str:
         """Strips 'for/with url: ...' suffixes and redacts full URL paths/credentials from error strings."""
         cleaned = re.sub(r"\s+(?:for|with)\s+url:\s+\S+", "", text, flags=re.IGNORECASE)
         cleaned = re.sub(
-            r"https?://[^\s'\")]+",
+            r"(?:https?|wss?)://[^\s'\")]+",
             lambda m: SyncDaemon._extract_safe_host(m.group(0)),
             cleaned,
+            flags=re.IGNORECASE,
         )
         return cleaned.strip()
 
@@ -208,6 +222,40 @@ class SyncDaemon:
     def _reset_remote_backoff(self) -> None:
         self._remote_consecutive_failures = 0
         self._next_remote_wait_sec = self.config.root_check_interval_sec
+        self._last_error = None
+
+    def get_health_status(self) -> tuple[bool, dict[str, object]]:
+        """Reports daemon liveness, StateDB readability, and watcher health for GET /health."""
+        db_ok = self.state.check_health()
+        running_thread = self._running_thread
+        coordinator_alive = bool(
+            running_thread is not None
+            and running_thread.is_alive()
+            and not self._stop_event.is_set()
+        )
+        watcher_required = self.config.allows_local_to_remote and self._watcher_started
+        watcher_alive = self.watcher.is_alive if self.config.allows_local_to_remote else None
+        healthy = db_ok and coordinator_alive and (not watcher_required or bool(watcher_alive))
+        details: dict[str, object] = {
+            "db_ok": db_ok,
+            "coordinator_alive": coordinator_alive,
+            "remote_connected": self._remote_connected,
+        }
+        if self.config.allows_local_to_remote:
+            details["watcher_alive"] = bool(watcher_alive)
+        return healthy, details
+
+    def get_runtime_stats(self) -> dict[str, object]:
+        """Returns sanitized live runtime telemetry merged into GET /stats."""
+        return {
+            "remote_connected": self._remote_connected,
+            "last_error": self._last_error,
+            "watcher_alive": self.watcher.is_alive if self.config.allows_local_to_remote else False,
+            "push_listener_active": bool(
+                self._push_listener is not None and self._push_listener.is_active
+            ),
+            "pending_local_events": self.watcher.pending_event_count(),
+        }
 
     def _start_or_restart_push_listener(self, caps: ServerCapabilities) -> None:
         if not self.config.allows_remote_to_local or self._stop_event.is_set():
@@ -243,6 +291,8 @@ class SyncDaemon:
                 self.config,
                 self.engine,
                 on_trigger=self.trigger_remote_check,
+                health_provider=self.get_health_status,
+                stats_provider=self.get_runtime_stats,
             )
             self._http_server.start()
 
@@ -254,11 +304,12 @@ class SyncDaemon:
             except requests.RequestException as exc:
                 caps = ServerCapabilities(discovery_succeeded=False)
                 self._remote_connected = False
+                self._last_error = self._format_network_error(exc)
                 self.watcher.notify_remote_disconnected()
                 self._record_remote_failure_backoff(exc)
                 logger.warning(
                     "Initial endpoint discovery deferred due to remote error (will retry on reconnect): %s",
-                    self._format_network_error(exc),
+                    self._last_error,
                 )
             self._capabilities = caps
             self._discovery_completed = caps.discovery_succeeded
@@ -270,6 +321,8 @@ class SyncDaemon:
                 )
             else:
                 self._remote_connected = False
+                if self._last_error is None:
+                    self._last_error = "Initial endpoint discovery incomplete (server unreachable)."
                 self.watcher.notify_remote_disconnected()
                 if self._remote_consecutive_failures == 0:
                     self._remote_consecutive_failures = 1
@@ -286,20 +339,23 @@ class SyncDaemon:
                     self._reset_remote_backoff()
                 except requests.RequestException as exc:
                     self._remote_connected = False
+                    self._last_error = self._format_network_error(exc)
                     self.watcher.notify_remote_disconnected()
                     delay = self._record_remote_failure_backoff(exc)
                     logger.warning(
                         "Initial sync deferred due to remote error (next attempt in %.1fs): %s",
                         delay,
-                        self._format_network_error(exc),
+                        self._last_error,
                     )
                 except Exception as exc:
+                    self._last_error = f"{type(exc).__name__}: {self._sanitize_error_text(str(exc))}"
                     logger.exception("Initial sync encountered an error (will retry in loop): %s", exc)
 
             # Start local inotify watcher when local -> remote pushes are enabled
             if not self._stop_event.is_set():
                 if self.config.allows_local_to_remote:
                     self.watcher.start()
+                    self._watcher_started = True
                 else:
                     logger.info(
                         "Local inotify watcher disabled (sync_direction=%s).",
@@ -361,21 +417,23 @@ class SyncDaemon:
                         logger.info("Reconnected successfully to ownCloud server.")
                 except requests.RequestException as exc:
                     delay = self._record_remote_failure_backoff(exc)
+                    self._last_error = self._format_network_error(exc)
                     if self._remote_connected:
                         self._remote_connected = False
                         self.watcher.notify_remote_disconnected()
                         logger.warning(
                             "Remote connection lost during Root ETag check (next attempt in %.1fs): %s",
                             delay,
-                            self._format_network_error(exc),
+                            self._last_error,
                         )
                     else:
                         logger.debug(
                             "Still unable to reach remote server (next attempt in %.1fs): %s",
                             delay,
-                            self._format_network_error(exc),
+                            self._last_error,
                         )
                 except Exception as exc:
+                    self._last_error = f"{type(exc).__name__}: {self._sanitize_error_text(str(exc))}"
                     logger.exception("Error during remote Root ETag check: %s", exc)
         finally:
             try:

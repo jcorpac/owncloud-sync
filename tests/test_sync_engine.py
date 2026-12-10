@@ -20,6 +20,7 @@ class FakeNode:
     rel_path: str
     is_dir: bool
     etag: str
+    file_id: str = ""
     content: bytes = b""
     mtime: float = 1700000000.0
     children: dict[str, FakeNode] = field(default_factory=dict)
@@ -35,13 +36,18 @@ class FakeOwnCloudWebDAVClient(OwnCloudWebDAVClient):
     def __init__(self, config: SyncConfig) -> None:
         super().__init__(config)
         self._etag_counter = 100
+        self._file_id_counter = 1000
         self.nodes: dict[str, FakeNode] = {
-            "/": FakeNode(rel_path="/", is_dir=True, etag="etag-100")
+            "/": FakeNode(rel_path="/", is_dir=True, etag="etag-100", file_id="fid-root")
         }
 
     def _next_etag(self) -> str:
         self._etag_counter += 1
         return f"etag-{self._etag_counter}"
+
+    def _next_file_id(self) -> str:
+        self._file_id_counter += 1
+        return f"fid-{self._file_id_counter}"
 
     def _bubble_etag(self, rel_path: str) -> str:
         norm = SyncConfig.normalize_rel_path(rel_path)
@@ -64,7 +70,12 @@ class FakeOwnCloudWebDAVClient(OwnCloudWebDAVClient):
             parent = curr or "/"
             curr = f"{curr}/{part}"
             if curr not in self.nodes:
-                node = FakeNode(rel_path=curr, is_dir=True, etag=self._next_etag())
+                node = FakeNode(
+                    rel_path=curr,
+                    is_dir=True,
+                    etag=self._next_etag(),
+                    file_id=self._next_file_id(),
+                )
                 self.nodes[curr] = node
                 self.nodes[parent].children[curr] = node
                 self._bubble_etag(curr)
@@ -79,6 +90,7 @@ class FakeOwnCloudWebDAVClient(OwnCloudWebDAVClient):
                 rel_path=norm,
                 is_dir=False,
                 etag="initial",
+                file_id=self._next_file_id(),
                 content=content,
                 mtime=mtime,
             )
@@ -88,6 +100,43 @@ class FakeOwnCloudWebDAVClient(OwnCloudWebDAVClient):
             node.content = content
             node.mtime = mtime
         return self._bubble_etag(norm)
+
+    def server_move(self, src_rel: str, dst_rel: str) -> str:
+        """Simulates a remote server-side rename/move preserving oc:id and node ETag while bubbling parent ETags."""
+        src_norm = SyncConfig.normalize_rel_path(src_rel)
+        dst_norm = SyncConfig.normalize_rel_path(dst_rel)
+        if src_norm == "/" or dst_norm == "/" or src_norm not in self.nodes:
+            raise KeyError(f"Missing source node: {src_norm}")
+        src_parent = StateDB.parent_of(src_norm) or "/"
+        dst_parent = StateDB.parent_of(dst_norm) or "/"
+        self.server_mkdir(dst_parent)
+
+        subtree_keys = sorted(
+            [k for k in self.nodes if k == src_norm or k.startswith(src_norm + "/")],
+            key=lambda p: (p.count("/"), p),
+        )
+        moved_nodes: list[tuple[str, FakeNode]] = []
+        for old_k in subtree_keys:
+            node = self.nodes.pop(old_k)
+            new_k = dst_norm + old_k[len(src_norm) :]
+            node.rel_path = new_k
+            moved_nodes.append((new_k, node))
+
+        if src_parent in self.nodes:
+            self.nodes[src_parent].children.pop(src_norm, None)
+
+        for new_k, node in moved_nodes:
+            node.children = {
+                dst_norm + child_k[len(src_norm) :]: child_node
+                for child_k, child_node in node.children.items()
+            }
+            self.nodes[new_k] = node
+
+        moved_root = self.nodes[dst_norm]
+        self.nodes[dst_parent].children[dst_norm] = moved_root
+        self._bubble_etag(src_parent)
+        self._bubble_etag(dst_parent)
+        return moved_root.etag
 
     def server_delete(self, rel_path: str) -> None:
         norm = SyncConfig.normalize_rel_path(rel_path)
@@ -114,6 +163,7 @@ class FakeOwnCloudWebDAVClient(OwnCloudWebDAVClient):
             etag=node.etag,
             size=len(node.content),
             mtime=node.mtime,
+            file_id=node.file_id or None,
             checksum=None if node.is_dir else f"SHA1:{hashlib.sha1(node.content).hexdigest()}",
             size_known=not node.is_dir,
         )
@@ -128,6 +178,7 @@ class FakeOwnCloudWebDAVClient(OwnCloudWebDAVClient):
             etag=node.etag,
             size=len(node.content),
             mtime=node.mtime,
+            file_id=node.file_id or None,
             checksum=None if node.is_dir else f"SHA1:{hashlib.sha1(node.content).hexdigest()}",
             size_known=not node.is_dir,
         )
@@ -138,6 +189,7 @@ class FakeOwnCloudWebDAVClient(OwnCloudWebDAVClient):
                 etag=c.etag,
                 size=len(c.content),
                 mtime=c.mtime,
+                file_id=c.file_id or None,
                 checksum=None if c.is_dir else f"SHA1:{hashlib.sha1(c.content).hexdigest()}",
                 size_known=not c.is_dir,
             )
@@ -211,6 +263,39 @@ class FakeOwnCloudWebDAVClient(OwnCloudWebDAVClient):
             if expected != "*" and existing.etag != expected:
                 self._raise_412(norm)
         self.server_delete(norm)
+
+    def move(
+        self,
+        src_rel: str,
+        dst_rel: str,
+        *,
+        overwrite: bool = False,
+        if_match: str | None = None,
+    ) -> str:
+        src_norm = SyncConfig.normalize_rel_path(src_rel)
+        dst_norm = SyncConfig.normalize_rel_path(dst_rel)
+        self.move_requests += 1
+        src_node = self.nodes.get(src_norm)
+        if src_node is None:
+            resp = requests.Response()
+            resp.status_code = 404
+            resp.reason = "Not Found"
+            raise requests.HTTPError("404 Client Error: Not Found", response=resp)
+        if if_match:
+            expected = self._clean_etag(if_match)
+            if expected != "*" and src_node.etag != expected:
+                self._raise_412(src_norm)
+        dst_parent = StateDB.parent_of(dst_norm) or "/"
+        if dst_parent not in self.nodes or not self.nodes[dst_parent].is_dir:
+            resp = requests.Response()
+            resp.status_code = 409
+            resp.reason = "Conflict"
+            raise requests.HTTPError("409 Client Error: Conflict", response=resp)
+        if dst_norm in self.nodes and not overwrite:
+            self._raise_412(dst_norm)
+        if dst_norm in self.nodes:
+            self.server_delete(dst_norm)
+        return self.server_move(src_norm, dst_norm)
 
 
 class SyncEngineZeroChurnTest(unittest.TestCase):

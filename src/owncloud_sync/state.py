@@ -31,7 +31,7 @@ class StateDB:
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
 
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
 
     def _init_schema(self) -> None:
         with self._lock, self._conn:
@@ -54,6 +54,9 @@ class StateDB:
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_sync_state_parent ON sync_state(parent_path);"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sync_state_file_id ON sync_state(remote_file_id);"
             )
             row = self._conn.execute("PRAGMA user_version;").fetchone()
             current_version = int(row[0]) if row is not None else 0
@@ -82,6 +85,114 @@ class StateDB:
                 "SELECT * FROM sync_state WHERE parent_path = ?", (parent_path,)
             ).fetchall()
             return {row["rel_path"]: self._row_to_entry(row) for row in rows}
+
+    def get_by_file_id(self, remote_file_id: str) -> list[SyncEntry]:
+        """Returns all tracked entries matching a non-empty remote oc:id / file ID."""
+        if not remote_file_id:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM sync_state WHERE remote_file_id = ?", (remote_file_id,)
+            ).fetchall()
+            return [self._row_to_entry(row) for row in rows]
+
+    def check_health(self) -> bool:
+        """Verifies the SQLite connection is open and readable."""
+        with self._lock:
+            if self._closed:
+                return False
+            try:
+                row = self._conn.execute("SELECT 1").fetchone()
+                return row is not None and int(row[0]) == 1
+            except sqlite3.Error:
+                return False
+
+    @staticmethod
+    def _subtree_range(rel_path: str) -> tuple[str, str]:
+        """Returns exact case-sensitive [lo, hi) bounds matching descendants under rel_path/."""
+        return rel_path + "/", rel_path + "0"
+
+    def get_subtree(self, rel_path: str) -> list[SyncEntry]:
+        """Returns rel_path and all tracked descendants using exact case-sensitive matching."""
+        with self._lock:
+            if rel_path == "/":
+                rows = self._conn.execute(
+                    "SELECT * FROM sync_state ORDER BY rel_path"
+                ).fetchall()
+            else:
+                lo, hi = self._subtree_range(rel_path)
+                rows = self._conn.execute(
+                    "SELECT * FROM sync_state WHERE rel_path = ? OR (rel_path >= ? AND rel_path < ?) ORDER BY rel_path",
+                    (rel_path, lo, hi),
+                ).fetchall()
+            return [self._row_to_entry(row) for row in rows]
+
+    def rename_subtree(
+        self,
+        old_rel: str,
+        new_rel: str,
+        *,
+        new_etag: str | None = None,
+        new_mtime: float | None = None,
+    ) -> int:
+        """Atomically relocates old_rel and any descendants to new_rel, preserving metadata."""
+        if (
+            old_rel == "/"
+            or new_rel == "/"
+            or old_rel == new_rel
+            or new_rel.startswith(old_rel + "/")
+            or old_rel.startswith(new_rel + "/")
+        ):
+            raise ValueError(f"Invalid subtree rename: {old_rel!r} -> {new_rel!r}")
+        now = time.time()
+        old_lo, old_hi = self._subtree_range(old_rel)
+        new_lo, new_hi = self._subtree_range(new_rel)
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                "SELECT * FROM sync_state WHERE rel_path = ? OR (rel_path >= ? AND rel_path < ?)",
+                (old_rel, old_lo, old_hi),
+            ).fetchall()
+            if not rows:
+                return 0
+            self._conn.execute(
+                "DELETE FROM sync_state WHERE rel_path = ? OR (rel_path >= ? AND rel_path < ?)",
+                (old_rel, old_lo, old_hi),
+            )
+            self._conn.execute(
+                "DELETE FROM sync_state WHERE rel_path = ? OR (rel_path >= ? AND rel_path < ?)",
+                (new_rel, new_lo, new_hi),
+            )
+            updated_rows = []
+            for row in rows:
+                orig_path = row["rel_path"]
+                suffix = orig_path[len(old_rel) :]
+                dst_path = new_rel + suffix
+                dst_parent = self.parent_of(dst_path)
+                etag = new_etag if (orig_path == old_rel and new_etag is not None) else row["remote_etag"]
+                mtime = new_mtime if (orig_path == old_rel and new_mtime is not None) else float(row["local_mtime"])
+                updated_rows.append(
+                    (
+                        dst_path,
+                        dst_parent,
+                        int(row["is_dir"]),
+                        etag,
+                        row["remote_file_id"],
+                        mtime,
+                        int(row["local_size"]),
+                        now,
+                    )
+                )
+            self._conn.executemany(
+                """
+                INSERT INTO sync_state (
+                    rel_path, parent_path, is_dir, remote_etag,
+                    remote_file_id, local_mtime, local_size, last_synced_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                updated_rows,
+            )
+            return len(updated_rows)
 
     def upsert(
         self,
@@ -137,15 +248,10 @@ class StateDB:
             if rel_path == "/":
                 self._conn.execute("DELETE FROM sync_state")
             else:
-                escaped = (
-                    rel_path.replace("\\", "\\\\")
-                    .replace("%", "\\%")
-                    .replace("_", "\\_")
-                )
-                prefix = escaped + "/%"
+                lo, hi = self._subtree_range(rel_path)
                 self._conn.execute(
-                    "DELETE FROM sync_state WHERE rel_path = ? OR rel_path LIKE ? ESCAPE '\\'",
-                    (rel_path, prefix),
+                    "DELETE FROM sync_state WHERE rel_path = ? OR (rel_path >= ? AND rel_path < ?)",
+                    (rel_path, lo, hi),
                 )
 
     def all_entries(self) -> dict[str, SyncEntry]:
@@ -161,15 +267,10 @@ class StateDB:
                     "SELECT COUNT(*) AS c FROM sync_state WHERE is_dir = 0"
                 ).fetchone()
             else:
-                escaped = (
-                    rel_path.replace("\\", "\\\\")
-                    .replace("%", "\\%")
-                    .replace("_", "\\_")
-                )
-                prefix = escaped + "/%"
+                lo, hi = self._subtree_range(rel_path)
                 row = self._conn.execute(
-                    "SELECT COUNT(*) AS c FROM sync_state WHERE is_dir = 0 AND (rel_path = ? OR rel_path LIKE ? ESCAPE '\\')",
-                    (rel_path, prefix),
+                    "SELECT COUNT(*) AS c FROM sync_state WHERE is_dir = 0 AND (rel_path = ? OR (rel_path >= ? AND rel_path < ?))",
+                    (rel_path, lo, hi),
                 ).fetchone()
             return int(row["c"]) if row is not None else 0
 
