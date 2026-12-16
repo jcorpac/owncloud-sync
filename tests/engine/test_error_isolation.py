@@ -838,7 +838,6 @@ class ErrorIsolationEngineTest(SyncEngineTestCase):
         (self.local_dir / "Docs" / "move_src.txt").rename(self.local_dir / "Docs" / "d_move_dst_500.txt")
 
         orig_upload = self.client.upload_file
-        orig_move = self.client.move
 
         def upload_with_500(rel_path: str, local_source: Path, **kwargs):
             if rel_path in ("/Docs/b_poison_500.txt", "/Docs/d_move_dst_500.txt"):
