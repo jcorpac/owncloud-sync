@@ -169,6 +169,8 @@ class LocalSyncWatcher:
         self._consecutive_failures: int = 0
         self._retry_not_before: float = 0.0
         self._remote_error_active: bool = False
+        self._path_retry_state: dict[str, tuple[int, float]] = {}
+        self._last_logged_error: str | None = None
         self._wake_event = threading.Event()
         self._stop_event = threading.Event()
         self._observer: Observer | None = None
@@ -589,27 +591,30 @@ class LocalSyncWatcher:
             return None
         return max(0.0, seconds)
 
+    def _compute_backoff_delay(self, attempt: int, exc: requests.RequestException) -> float:
+        if self._retry_initial_backoff_sec <= 0:
+            exp_delay = 0.0
+        else:
+            try:
+                exp_delay = min(
+                    self._retry_initial_backoff_sec * (2 ** min(attempt - 1, 1023)),
+                    self._retry_max_backoff_sec,
+                )
+            except OverflowError:
+                exp_delay = self._retry_max_backoff_sec
+        retry_after = self._parse_retry_after(exc)
+        return (
+            min(max(exp_delay, retry_after), self._retry_max_backoff_sec)
+            if retry_after is not None
+            else exp_delay
+        )
+
     def _record_retry_failure(self, exc: requests.RequestException) -> tuple[float, bool, int]:
         """Advances exponential backoff state after a failed request and returns (delay, is_first_error, attempt)."""
         with self._lock:
             self._consecutive_failures += 1
             attempt = self._consecutive_failures
-            if self._retry_initial_backoff_sec <= 0:
-                exp_delay = 0.0
-            else:
-                try:
-                    exp_delay = min(
-                        self._retry_initial_backoff_sec * (2 ** min(attempt - 1, 1023)),
-                        self._retry_max_backoff_sec,
-                    )
-                except OverflowError:
-                    exp_delay = self._retry_max_backoff_sec
-            retry_after = self._parse_retry_after(exc)
-            delay = (
-                min(max(exp_delay, retry_after), self._retry_max_backoff_sec)
-                if retry_after is not None
-                else exp_delay
-            )
+            delay = self._compute_backoff_delay(attempt, exc)
             self._retry_not_before = time.monotonic() + delay
             is_first_error = not self._remote_error_active
             self._remote_error_active = True
@@ -621,10 +626,14 @@ class LocalSyncWatcher:
         first_warning_prefix: str,
         debug_prefix: str,
     ) -> None:
-        """Records retry backoff for a failed request and logs once at WARNING, then DEBUG until recovery."""
+        """Records retry backoff for a failed request and logs WARNING on first error or changed error, else DEBUG."""
         delay, is_first_error, attempt = self._record_retry_failure(exc)
         err_msg = self._format_request_error(exc)
-        if is_first_error:
+        with self._lock:
+            changed_error = err_msg != self._last_logged_error
+            if is_first_error or changed_error:
+                self._last_logged_error = err_msg
+        if is_first_error or changed_error:
             logger.warning(
                 "%s: %s (next attempt in %.1fs; suppressing repeated warnings until recovery)",
                 first_warning_prefix,
@@ -640,6 +649,72 @@ class LocalSyncWatcher:
                 err_msg,
             )
 
+    def _record_per_path_retry_failure(
+        self,
+        exc: requests.RequestException,
+        *,
+        failed_paths: set[str],
+        failed_moves: list[tuple[str, str]],
+        succeeded_paths: set[str],
+        succeeded_moves: list[tuple[str, str]],
+        had_successes: bool,
+    ) -> None:
+        """Applies exponential backoff only to failing paths so healthy edits continue immediately."""
+        now = time.monotonic()
+        retry_ts = now - self.debounce_sec
+        err_msg = self._format_request_error(exc)
+        max_delay = 0.0
+        with self._lock:
+            for p in succeeded_paths:
+                self._path_retry_state.pop(p, None)
+            for m_src, m_dst in succeeded_moves:
+                self._path_retry_state.pop(m_src, None)
+                self._path_retry_state.pop(m_dst, None)
+
+            for rel_path in failed_paths:
+                prev_attempt, _ = self._path_retry_state.get(rel_path, (0, 0.0))
+                attempt = prev_attempt + 1
+                delay = self._compute_backoff_delay(attempt, exc)
+                max_delay = max(max_delay, delay)
+                self._path_retry_state[rel_path] = (attempt, now + delay)
+                self._pending.setdefault(rel_path, retry_ts)
+
+            for src_rel, dst_rel in failed_moves:
+                prev_attempt, _ = self._path_retry_state.get(dst_rel, (0, 0.0))
+                attempt = prev_attempt + 1
+                delay = self._compute_backoff_delay(attempt, exc)
+                max_delay = max(max_delay, delay)
+                self._path_retry_state[dst_rel] = (attempt, now + delay)
+                self._pending_moves.setdefault(dst_rel, (src_rel, retry_ts))
+
+            active_keys = set(self._pending.keys()) | set(self._pending_moves.keys())
+            for k in list(self._path_retry_state.keys()):
+                if k not in active_keys:
+                    del self._path_retry_state[k]
+
+            if had_successes:
+                self._consecutive_failures = 0
+                self._retry_not_before = 0.0
+
+            should_warn = err_msg != self._last_logged_error
+            if should_warn:
+                self._last_logged_error = err_msg
+
+        if should_warn:
+            logger.warning(
+                "Error pushing %d local path(s) to ownCloud (retrying failed paths in %.1fs; healthy paths unaffected): %s",
+                len(failed_paths) + len(failed_moves),
+                max_delay,
+                err_msg,
+            )
+        else:
+            logger.debug(
+                "Still unable to push %d deferred local path(s) (next attempt in %.1fs): %s",
+                len(failed_paths) + len(failed_moves),
+                max_delay,
+                err_msg,
+            )
+
     def _record_retry_success(self) -> None:
         """Resets backoff state after a successful push/reconcile and logs recovery if previously failing."""
         with self._lock:
@@ -647,6 +722,7 @@ class LocalSyncWatcher:
             self._consecutive_failures = 0
             self._retry_not_before = 0.0
             self._remote_error_active = False
+            self._last_logged_error = None
         if was_in_error:
             logger.info("Local change push recovered; ownCloud server is reachable again.")
 
@@ -665,9 +741,11 @@ class LocalSyncWatcher:
         with self._lock:
             self._consecutive_failures = 0
             self._retry_not_before = 0.0
+            self._path_retry_state.clear()
             has_pending = bool(self._pending or self._pending_moves or self._overflow_last_seen is not None)
             if not has_pending:
                 self._remote_error_active = False
+                self._last_logged_error = None
         if has_pending:
             self._wake_event.set()
 
@@ -692,6 +770,7 @@ class LocalSyncWatcher:
             self._pending.clear()
             moves = [(src, dst) for dst, (src, _ts) in self._pending_moves.items()]
             self._pending_moves.clear()
+            self._path_retry_state.clear()
             overflow = self._overflow_last_seen is not None
             self._overflow_last_seen = None
         actions = 0
@@ -708,9 +787,32 @@ class LocalSyncWatcher:
 
     def _debounce_loop(self) -> None:
         while not self._stop_event.is_set():
+            now_wait = time.monotonic()
             with self._lock:
-                remaining = self._retry_not_before - time.monotonic()
+                remaining = self._retry_not_before - now_wait
+                path_waits = [
+                    nb - now_wait
+                    for p, (_att, nb) in self._path_retry_state.items()
+                    if (p in self._pending or p in self._pending_moves) and nb > now_wait
+                ]
+                debounce_waits: list[float] = []
+                if remaining <= 0.0:
+                    for p, last_seen in self._pending.items():
+                        ps = self._path_retry_state.get(p)
+                        if ps is None or now_wait >= ps[1]:
+                            debounce_waits.append(max(0.01, (last_seen + self.debounce_sec) - now_wait))
+                    for d, (s, last_seen) in self._pending_moves.items():
+                        ds = self._path_retry_state.get(d)
+                        ss = self._path_retry_state.get(s)
+                        if (ds is None or now_wait >= ds[1]) and (ss is None or now_wait >= ss[1]):
+                            debounce_waits.append(max(0.01, (last_seen + self.debounce_sec) - now_wait))
             wait_timeout = max(0.05, remaining) if 0.0 < remaining < 0.5 else 0.5
+            for pw in path_waits:
+                if 0.0 < pw < wait_timeout:
+                    wait_timeout = max(0.05, pw)
+            for dw in debounce_waits:
+                if dw < wait_timeout:
+                    wait_timeout = max(0.01, dw)
             if 0.0 < self._periodic_reconcile_interval_sec < wait_timeout:
                 wait_timeout = max(0.05, self._periodic_reconcile_interval_sec)
             self._wake_event.wait(timeout=wait_timeout)
@@ -727,10 +829,19 @@ class LocalSyncWatcher:
                 if now < self._retry_not_before:
                     continue
                 for rel_path, last_seen in list(self._pending.items()):
+                    path_state = self._path_retry_state.get(rel_path)
+                    if path_state is not None and now < path_state[1]:
+                        continue
                     if now - last_seen >= self.debounce_sec:
                         ready_paths.add(rel_path)
                         del self._pending[rel_path]
                 for dst_rel, (src_rel, last_seen) in list(self._pending_moves.items()):
+                    dst_state = self._path_retry_state.get(dst_rel)
+                    src_state = self._path_retry_state.get(src_rel)
+                    if (dst_state is not None and now < dst_state[1]) or (
+                        src_state is not None and now < src_state[1]
+                    ):
+                        continue
                     if now - last_seen >= self.debounce_sec:
                         ready_moves.append((src_rel, dst_rel))
                         del self._pending_moves[dst_rel]
@@ -740,13 +851,22 @@ class LocalSyncWatcher:
                 ):
                     run_overflow_reconcile = True
                     self._overflow_last_seen = None
+                has_active_pending = any(
+                    (p not in self._path_retry_state or now >= self._path_retry_state[p][1])
+                    for p in self._pending
+                ) or any(
+                    (
+                        (d not in self._path_retry_state or now >= self._path_retry_state[d][1])
+                        and (s not in self._path_retry_state or now >= self._path_retry_state[s][1])
+                    )
+                    for d, (s, _ts) in self._pending_moves.items()
+                )
                 if (
                     self._periodic_reconcile_interval_sec > 0
                     and not run_overflow_reconcile
                     and not ready_paths
                     and not ready_moves
-                    and not self._pending
-                    and not self._pending_moves
+                    and not has_active_pending
                     and self._overflow_last_seen is None
                     and now - self._last_periodic_reconcile >= self._periodic_reconcile_interval_sec
                 ):
@@ -758,19 +878,63 @@ class LocalSyncWatcher:
                         self.engine.sync_local_paths(ready_paths, moves=ready_moves)
                     else:
                         self.engine.sync_local_paths(ready_paths)
-                    self._record_retry_success()
-                except requests.RequestException as exc:
-                    self._log_retry_failure(
-                        exc,
-                        first_warning_prefix="Error pushing local changes to ownCloud (will retry)",
-                        debug_prefix="Still unable to push local changes to ownCloud",
-                    )
-                    retry_ts = time.monotonic() - self.debounce_sec
                     with self._lock:
                         for rel_path in ready_paths:
-                            self._pending.setdefault(rel_path, retry_ts)
+                            self._path_retry_state.pop(rel_path, None)
                         for src_rel, dst_rel in ready_moves:
-                            self._pending_moves.setdefault(dst_rel, (src_rel, retry_ts))
+                            self._path_retry_state.pop(src_rel, None)
+                            self._path_retry_state.pop(dst_rel, None)
+                    self._record_retry_success()
+                except requests.RequestException as exc:
+                    consume_fn = getattr(self.engine, "consume_partial_local_failure", None)
+                    partial = consume_fn() if callable(consume_fn) else None
+                    if (
+                        partial is not None
+                        and not partial.aborted_early
+                        and (partial.failed_paths or partial.failed_moves)
+                    ):
+                        failed_move_set = set(partial.failed_moves)
+                        for m_src, m_dst in ready_moves:
+                            if (m_src, m_dst) not in failed_move_set and (
+                                m_src in partial.failed_paths
+                                or m_dst in partial.failed_paths
+                                or any(
+                                    fp.startswith(m_dst + "/") or m_dst.startswith(fp + "/")
+                                    for fp in partial.failed_paths
+                                )
+                            ):
+                                failed_move_set.add((m_src, m_dst))
+                        failed_moves_list = [m for m in ready_moves if m in failed_move_set]
+                        for m in partial.failed_moves:
+                            if m not in failed_move_set:
+                                failed_moves_list.append(m)
+                        move_covered_paths = {p for pair in failed_moves_list for p in pair}
+                        effective_failed_paths = partial.failed_paths - move_covered_paths
+                        succeeded_moves = [m for m in ready_moves if m not in failed_move_set]
+                        self._record_per_path_retry_failure(
+                            exc,
+                            failed_paths=effective_failed_paths,
+                            failed_moves=failed_moves_list,
+                            succeeded_paths=partial.succeeded_paths,
+                            succeeded_moves=succeeded_moves,
+                            had_successes=partial.had_successes,
+                        )
+                    else:
+                        self._log_retry_failure(
+                            exc,
+                            first_warning_prefix="Error pushing local changes to ownCloud (will retry)",
+                            debug_prefix="Still unable to push local changes to ownCloud",
+                        )
+                        retry_ts = time.monotonic() - self.debounce_sec
+                        succeeded_paths = partial.succeeded_paths if partial is not None else set()
+                        with self._lock:
+                            for rel_path in ready_paths:
+                                if rel_path in succeeded_paths:
+                                    self._path_retry_state.pop(rel_path, None)
+                                else:
+                                    self._pending.setdefault(rel_path, retry_ts)
+                            for src_rel, dst_rel in ready_moves:
+                                self._pending_moves.setdefault(dst_rel, (src_rel, retry_ts))
                     if self.on_error:
                         self.on_error(exc)
                 except Exception as exc:
@@ -808,25 +972,60 @@ class LocalSyncWatcher:
                         if self.on_error:
                             self.on_error(exc)
             elif run_periodic_reconcile:
+                now_p = time.monotonic()
                 with self._lock:
-                    in_backoff = time.monotonic() < self._retry_not_before
-                    has_unsettled = bool(
-                        self._pending
-                        or self._pending_moves
+                    in_backoff = now_p < self._retry_not_before
+                    backed_off_paths = {
+                        p
+                        for p, (_att, nb) in self._path_retry_state.items()
+                        if now_p < nb
+                    }
+                    has_unsettled = (
+                        any(
+                            (p not in self._path_retry_state or now_p >= self._path_retry_state[p][1])
+                            for p in self._pending
+                        )
+                        or any(
+                            (
+                                (d not in self._path_retry_state or now_p >= self._path_retry_state[d][1])
+                                and (s not in self._path_retry_state or now_p >= self._path_retry_state[s][1])
+                            )
+                            for d, (s, _ts) in self._pending_moves.items()
+                        )
                         or self._overflow_last_seen is not None
                     )
                 if not in_backoff and not has_unsettled and self.engine.config.allows_local_to_remote:
                     try:
                         logger.debug("Running periodic local reconciliation scan...")
-                        self.engine.reconcile_local_untracked()
+                        if backed_off_paths:
+                            self.engine.reconcile_local_untracked(skip_paths=backed_off_paths)
+                        else:
+                            self.engine.reconcile_local_untracked()
                         self._last_periodic_reconcile = time.monotonic()
                         self._record_retry_success()
                     except requests.RequestException as exc:
-                        self._log_retry_failure(
-                            exc,
-                            first_warning_prefix="Error during periodic local reconciliation (will retry)",
-                            debug_prefix="Still unable to run periodic local reconciliation",
-                        )
+                        consume_fn = getattr(self.engine, "consume_partial_local_failure", None)
+                        partial = consume_fn() if callable(consume_fn) else None
+                        if (
+                            partial is not None
+                            and not partial.aborted_early
+                            and (partial.failed_paths or partial.failed_moves)
+                        ):
+                            self._last_periodic_reconcile = time.monotonic()
+                            self._record_per_path_retry_failure(
+                                exc,
+                                failed_paths=partial.failed_paths,
+                                failed_moves=partial.failed_moves,
+                                succeeded_paths=partial.succeeded_paths,
+                                succeeded_moves=[],
+                                had_successes=partial.had_successes,
+                            )
+                        else:
+                            self._log_retry_failure(
+                                exc,
+                                first_warning_prefix="Error during periodic local reconciliation (will retry)",
+                                debug_prefix="Still unable to run periodic local reconciliation",
+                            )
                         if self.on_error:
                             self.on_error(exc)
                     except Exception as exc:

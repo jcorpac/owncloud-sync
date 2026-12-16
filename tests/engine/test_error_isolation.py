@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 import unittest
@@ -823,6 +824,301 @@ class ErrorIsolationEngineTest(SyncEngineTestCase):
         self.assertFalse(self.engine.sync_from_remote())
         self.assertEqual(self.client.depth0_requests - d0_before, 1)
         self.assertEqual(self.client.depth1_requests - d1_before, 0)
+
+    def test_sync_local_paths_http_500_defers_poison_path_refreshes_etags_and_aborts_after_3_consecutive(self) -> None:
+        self.client.server_put_file("/Docs/del_me.txt", b"delete-me")
+        self.client.server_put_file("/Docs/move_src.txt", b"move-content")
+        self.engine.sync_from_remote()
+        self.engine._suppressed_paths.clear()
+
+        (self.local_dir / "Docs" / "a_before.txt").write_bytes(b"before")
+        (self.local_dir / "Docs" / "b_poison_500.txt").write_bytes(b"poison-500")
+        (self.local_dir / "Docs" / "c_after.txt").write_bytes(b"after")
+        (self.local_dir / "Docs" / "del_me.txt").unlink()
+        (self.local_dir / "Docs" / "move_src.txt").rename(self.local_dir / "Docs" / "d_move_dst_500.txt")
+
+        orig_upload = self.client.upload_file
+        orig_move = self.client.move
+
+        def upload_with_500(rel_path: str, local_source: Path, **kwargs):
+            if rel_path in ("/Docs/b_poison_500.txt", "/Docs/d_move_dst_500.txt"):
+                raise _http_error(500, "Internal Server Error")
+            return orig_upload(rel_path, local_source, **kwargs)
+
+        def move_with_405(src_rel: str, dst_rel: str, **kwargs):
+            raise _http_error(405, "Method Not Allowed")
+
+        with (
+            self.assertLogs("owncloud_sync.engine", level="WARNING") as log_ctx,
+            patch.object(self.client, "upload_file", side_effect=upload_with_500),
+            patch.object(self.client, "move", side_effect=move_with_405),
+        ):
+            with self.assertRaises(requests.HTTPError):
+                self.engine.sync_local_paths(
+                    [
+                        "/Docs/a_before.txt",
+                        "/Docs/b_poison_500.txt",
+                        "/Docs/c_after.txt",
+                        "/Docs/del_me.txt",
+                    ],
+                    moves=[("/Docs/move_src.txt", "/Docs/d_move_dst_500.txt")],
+                )
+
+        # Healthy siblings uploaded & deletion pushed; fallback-move source preserved!
+        self.assertIn("/Docs/a_before.txt", self.client.nodes)
+        self.assertIn("/Docs/c_after.txt", self.client.nodes)
+        self.assertNotIn("/Docs/del_me.txt", self.client.nodes)
+        self.assertIn("/Docs/move_src.txt", self.client.nodes)
+        self.assertNotIn("/Docs/b_poison_500.txt", self.client.nodes)
+        self.assertNotIn("/Docs/d_move_dst_500.txt", self.client.nodes)
+
+        # Root ETag refreshed so idle sync_from_remote() does 1 Depth:0, 0 Depth:1
+        root_entry = self.state.get("/")
+        self.assertIsNotNone(root_entry)
+        self.assertEqual(root_entry.remote_etag, self.client.nodes["/"].etag)
+        d0_before = self.client.depth0_requests
+        d1_before = self.client.depth1_requests
+        self.assertFalse(self.engine.sync_from_remote())
+        self.assertEqual(self.client.depth0_requests - d0_before, 1)
+        self.assertEqual(self.client.depth1_requests - d1_before, 0)
+
+        # Exact failing paths logged at WARNING; file_errors NOT incremented for retryable 500
+        warn_text = "\n".join(r.getMessage() for r in log_ctx.records if r.levelno == logging.WARNING)
+        self.assertIn("/Docs/b_poison_500.txt", warn_text)
+        self.assertIn("/Docs/d_move_dst_500.txt", warn_text)
+        self.assertEqual(self.engine.stats.file_errors, 0)
+
+        partial = self.engine.consume_partial_local_failure()
+        self.assertIsNotNone(partial)
+        assert partial is not None
+        self.assertEqual(partial.failed_paths, {"/Docs/b_poison_500.txt", "/Docs/d_move_dst_500.txt"})
+        self.assertTrue(partial.had_successes)
+        self.assertFalse(partial.aborted_early)
+
+        # 3 consecutive HTTP 500 paths abort early (circuit breaker)
+        for i in range(5):
+            (self.local_dir / "Docs" / f"outage_{i}.txt").write_bytes(b"outage")
+        attempted: list[str] = []
+
+        def all_500(rel_path: str, local_source: Path, **kwargs):
+            attempted.append(rel_path)
+            raise _http_error(500, "Internal Server Error")
+
+        with (
+            self.assertLogs("owncloud_sync.engine", level="WARNING"),
+            patch.object(self.client, "upload_file", side_effect=all_500),
+        ):
+            with self.assertRaises(requests.HTTPError):
+                self.engine.sync_local_paths([f"/Docs/outage_{i}.txt" for i in range(5)])
+
+        self.assertEqual(len(attempted), 3)
+        partial_abort = self.engine.consume_partial_local_failure()
+        self.assertIsNotNone(partial_abort)
+        assert partial_abort is not None
+        self.assertTrue(partial_abort.aborted_early)
+
+    def test_sync_from_remote_http_500_defers_single_path_and_aborts_after_3_consecutive(self) -> None:
+        self.client.server_put_file("/Alpha/ok.txt", b"alpha-ok")
+        self.client.server_put_file("/Broken/bad_500.txt", b"bad-500")
+        self.client.server_put_file("/Zulu/ok.txt", b"zulu-ok")
+
+        orig_dl = self.client.download_file
+
+        def dl_500_on_bad(rel_path: str, local_target: Path, *args, **kwargs):
+            if rel_path == "/Broken/bad_500.txt":
+                raise _http_error(500, "Internal Server Error")
+            return orig_dl(rel_path, local_target, *args, **kwargs)
+
+        with (
+            self.assertLogs("owncloud_sync.engine", level="WARNING") as log_ctx,
+            patch.object(self.client, "download_file", side_effect=dl_500_on_bad),
+        ):
+            with self.assertRaises(requests.HTTPError):
+                self.engine.sync_from_remote()
+
+        # Healthy sibling directories downloaded & stamped; failing dir & '/' stay unstamped
+        self.assertEqual((self.local_dir / "Alpha" / "ok.txt").read_bytes(), b"alpha-ok")
+        self.assertEqual((self.local_dir / "Zulu" / "ok.txt").read_bytes(), b"zulu-ok")
+        self.assertIsNotNone(self.state.get("/Alpha"))
+        self.assertIsNotNone(self.state.get("/Zulu"))
+        self.assertIsNone(self.state.get("/Broken"))
+        self.assertIsNone(self.state.get("/"))
+        self.assertEqual(self.engine.stats.file_errors, 0)
+
+        warn_text = "\n".join(r.getMessage() for r in log_ctx.records if r.levelno == logging.WARNING)
+        self.assertIn("/Broken/bad_500.txt", warn_text)
+
+        # 3 consecutive HTTP 500s abort early
+        for i in range(4):
+            self.client.server_put_file(f"/Outage/f_{i}.txt", b"x")
+        dl_attempts: list[str] = []
+
+        def dl_all_500(rel_path: str, local_target: Path, *args, **kwargs):
+            if rel_path.startswith("/Outage/"):
+                dl_attempts.append(rel_path)
+                raise _http_error(500, "Internal Server Error")
+            return orig_dl(rel_path, local_target, *args, **kwargs)
+
+        with (
+            self.assertLogs("owncloud_sync.engine", level="WARNING"),
+            patch.object(self.client, "download_file", side_effect=dl_all_500),
+        ):
+            with self.assertRaises(requests.HTTPError):
+                self.engine.sync_from_remote()
+
+        self.assertEqual(len(dl_attempts), 3)
+
+    def test_reconcile_local_untracked_http_500_defers_single_path_and_refreshes_etags(self) -> None:
+        self.client.server_put_file("/Offline/del_ok.txt", b"gone")
+        self.engine.sync_from_remote()
+        self.engine._suppressed_paths.clear()
+
+        (self.local_dir / "Offline" / "a_ok.txt").write_bytes(b"ok-1")
+        (self.local_dir / "Offline" / "b_500.txt").write_bytes(b"bad-500")
+        (self.local_dir / "Offline" / "c_ok.txt").write_bytes(b"ok-2")
+        (self.local_dir / "Offline" / "del_ok.txt").unlink()
+
+        orig_upload = self.client.upload_file
+
+        def upload_500(rel_path: str, local_source: Path, **kwargs):
+            if rel_path == "/Offline/b_500.txt":
+                raise _http_error(500, "Internal Server Error")
+            return orig_upload(rel_path, local_source, **kwargs)
+
+        with (
+            self.assertLogs("owncloud_sync.engine", level="WARNING") as log_ctx,
+            patch.object(self.client, "upload_file", side_effect=upload_500),
+        ):
+            with self.assertRaises(requests.HTTPError):
+                self.engine.reconcile_local_untracked()
+
+        self.assertIn("/Offline/a_ok.txt", self.client.nodes)
+        self.assertIn("/Offline/c_ok.txt", self.client.nodes)
+        self.assertNotIn("/Offline/del_ok.txt", self.client.nodes)
+        self.assertNotIn("/Offline/b_500.txt", self.client.nodes)
+        root_entry = self.state.get("/")
+        self.assertIsNotNone(root_entry)
+        self.assertEqual(root_entry.remote_etag, self.client.nodes["/"].etag)
+        warn_text = "\n".join(r.getMessage() for r in log_ctx.records if r.levelno == logging.WARNING)
+        self.assertIn("/Offline/b_500.txt", warn_text)
+
+    def test_retryable_404_405_500_consecutive_counter_resets_on_success_and_redacts_secrets(self) -> None:
+        """404/405/500 reset consecutive counter on healthy sibling, redact URLs/creds, and keep zero-churn."""
+        self.client.server_put_file("/Docs/init.txt", b"init")
+        self.engine.sync_from_remote()
+        self.engine._suppressed_paths.clear()
+
+        docs = self.local_dir / "Docs"
+        (docs / "a_404.txt").write_bytes(b"a")
+        (docs / "b_405.txt").write_bytes(b"b")
+        (docs / "c_ok.txt").write_bytes(b"c")
+        (docs / "d_404.txt").write_bytes(b"d")
+        (docs / "e_500.txt").write_bytes(b"e")
+        (docs / "f_ok.txt").write_bytes(b"f")
+
+        orig_upload = self.client.upload_file
+        secret_url = "https://admin:SuperSecretPass123@cloud.example.com/remote.php/dav/files/admin/Docs"
+
+        def scripted_upload(rel_path: str, local_source: Path, **kwargs):
+            if rel_path in ("/Docs/a_404.txt", "/Docs/d_404.txt"):
+                raise requests.HTTPError(
+                    f"404 Not Found for url: {secret_url}",
+                    response=_mock_resp(404, reason="Not Found"),
+                )
+            if rel_path == "/Docs/b_405.txt":
+                raise requests.HTTPError(
+                    f"405 Method Not Allowed for url: {secret_url}",
+                    response=_mock_resp(405, reason="Method Not Allowed"),
+                )
+            if rel_path == "/Docs/e_500.txt":
+                raise requests.HTTPError(
+                    f"500 Internal Server Error for url: {secret_url}",
+                    response=_mock_resp(500, reason="Internal Server Error"),
+                )
+            return orig_upload(rel_path, local_source, **kwargs)
+
+        with (
+            self.assertLogs("owncloud_sync.engine", level="WARNING") as log_ctx,
+            patch.object(self.client, "upload_file", side_effect=scripted_upload),
+        ):
+            with self.assertRaises(requests.HTTPError):
+                self.engine.sync_local_paths(
+                    [
+                        "/Docs/a_404.txt",
+                        "/Docs/b_405.txt",
+                        "/Docs/c_ok.txt",
+                        "/Docs/d_404.txt",
+                        "/Docs/e_500.txt",
+                        "/Docs/f_ok.txt",
+                    ]
+                )
+
+        # 4 total failures separated by c_ok.txt must NOT trip the 3-consecutive breaker, so f_ok.txt uploads!
+        self.assertIn("/Docs/c_ok.txt", self.client.nodes)
+        self.assertIn("/Docs/f_ok.txt", self.client.nodes)
+        partial = self.engine.consume_partial_local_failure()
+        self.assertIsNotNone(partial)
+        assert partial is not None
+        self.assertFalse(partial.aborted_early)
+        self.assertEqual(
+            partial.failed_paths,
+            {"/Docs/a_404.txt", "/Docs/b_405.txt", "/Docs/d_404.txt", "/Docs/e_500.txt"},
+        )
+        self.assertEqual(partial.succeeded_paths, {"/Docs/c_ok.txt", "/Docs/f_ok.txt"})
+
+        # Exact failing relative paths logged at WARNING without leaking credentials or URLs
+        warn_text = "\n".join(r.getMessage() for r in log_ctx.records if r.levelno == logging.WARNING)
+        for p in ("/Docs/a_404.txt", "/Docs/b_405.txt", "/Docs/d_404.txt", "/Docs/e_500.txt"):
+            self.assertIn(p, warn_text)
+        self.assertNotIn("SuperSecretPass123", warn_text)
+        self.assertNotIn("cloud.example.com", warn_text)
+
+        # Zero-churn invariant: ancestor ETags refreshed so next sync_from_remote does 0 Depth:1 scans
+        scans_before = self.engine.stats.selective_folder_scans
+        skipped_before = self.engine.stats.skipped_unchanged_roots
+        self.assertFalse(self.engine.sync_from_remote())
+        self.assertEqual(self.engine.stats.selective_folder_scans, scans_before)
+        self.assertEqual(self.engine.stats.skipped_unchanged_roots, skipped_before + 1)
+
+    def test_bug_sync_local_paths_nested_new_dir_and_child_poison_trips_circuit_breaker(self) -> None:
+        """
+        BUG EXPOSURE (engine.py:1625-1639, 1835-1968): When a new nested directory tree
+        (/A, /A/B, /A/B/poison.txt) is passed to sync_local_paths() in one batch,
+        _scan_local_subtree() is invoked for /A and again for /A/B, retrying the single
+        poison.txt 3 times consecutively in the same batch and tripping aborted_early=True!
+        """
+        self.engine.sync_from_remote()
+        self.engine._suppressed_paths.clear()
+
+        poison = self.local_dir / "A" / "B" / "poison.txt"
+        healthy = self.local_dir / "Z" / "Sub" / "Deep" / "healthy.txt"
+        poison.parent.mkdir(parents=True, exist_ok=True)
+        healthy.parent.mkdir(parents=True, exist_ok=True)
+        poison.write_bytes(b"poison")
+        healthy.write_bytes(b"healthy")
+
+        orig_upload = self.client.upload_file
+
+        def fail_poison(rel_path: str, local_source: Path, **kwargs):
+            if rel_path == "/A/B/poison.txt":
+                raise _http_error(500, "Internal Server Error")
+            return orig_upload(rel_path, local_source, **kwargs)
+
+        with (
+            self.assertLogs("owncloud_sync.engine", level="WARNING"),
+            patch.object(self.client, "upload_file", side_effect=fail_poison),
+        ):
+            with self.assertRaises(requests.HTTPError):
+                self.engine.sync_local_paths(
+                    ["/A", "/A/B", "/A/B/poison.txt", "/Z/Sub/Deep/healthy.txt"]
+                )
+
+        partial = self.engine.consume_partial_local_failure()
+        self.assertIsNotNone(partial)
+        assert partial is not None
+        self.assertFalse(partial.aborted_early)
+        self.assertEqual(partial.failed_paths, {"/A/B/poison.txt"})
+        self.assertIn("/Z/Sub/Deep/healthy.txt", self.client.nodes)
 
 
 if __name__ == "__main__":

@@ -697,6 +697,263 @@ class BackoffAndRetriesEngineTest(SyncEngineTestCase):
         self.assertNotIn("SECRET_1", watcher_sanitized)
         self.assertNotIn("SECRET_2", watcher_sanitized)
 
+    def test_watcher_per_path_http_500_backoff_does_not_block_healthy_edits(self) -> None:
+        """A single HTTP 500 path backs off per-path while healthy siblings & subsequent edits sync immediately."""
+        self.engine.sync_from_remote()
+        watcher = LocalSyncWatcher(
+            self.engine,
+            debounce_sec=0.02,
+            retry_initial_backoff_sec=0.35,
+            retry_max_backoff_sec=0.6,
+        )
+
+        poison = self.local_dir / "Docs" / "b_poison_500.txt"
+        healthy1 = self.local_dir / "Docs" / "a_healthy.txt"
+        healthy2 = self.local_dir / "Docs" / "c_later_healthy.txt"
+        poison.parent.mkdir(parents=True, exist_ok=True)
+        poison.write_bytes(b"poison")
+        healthy1.write_bytes(b"healthy-1")
+
+        orig_upload = self.client.upload_file
+        poison_should_fail = [True]
+
+        def scripted_upload(rel_path: str, local_source: Path, **kwargs):
+            if rel_path == "/Docs/b_poison_500.txt" and poison_should_fail[0]:
+                raise requests.HTTPError(
+                    "500 Server Error",
+                    response=MagicMock(status_code=500, reason="Internal Server Error", headers={}),
+                )
+            return orig_upload(rel_path, local_source, **kwargs)
+
+        with (
+            self.assertLogs("owncloud_sync.watcher", level="WARNING"),
+            patch("owncloud_sync.watcher.Observer", return_value=MagicMock()),
+            patch.object(self.client, "upload_file", side_effect=scripted_upload),
+        ):
+            watcher.start()
+            try:
+                watcher.record_fs_path(healthy1)
+                watcher.record_fs_path(poison)
+                deadline = time.monotonic() + 2.0
+                while "/Docs/a_healthy.txt" not in self.client.nodes and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                time.sleep(0.05)
+
+                self.assertIn("/Docs/a_healthy.txt", self.client.nodes)
+                self.assertEqual(watcher.pending_event_count(), 1)
+
+                # Subsequent healthy edit MUST upload immediately even while poison is in backoff!
+                healthy2.write_bytes(b"healthy-2")
+                watcher.record_fs_path(healthy2)
+                deadline = time.monotonic() + 0.25
+                while "/Docs/c_later_healthy.txt" not in self.client.nodes and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertIn("/Docs/c_later_healthy.txt", self.client.nodes)
+
+                # Once 500 resolves, poison path retries after backoff and succeeds
+                poison_should_fail[0] = False
+                deadline = time.monotonic() + 2.0
+                while "/Docs/b_poison_500.txt" not in self.client.nodes and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertIn("/Docs/b_poison_500.txt", self.client.nodes)
+            finally:
+                watcher.stop()
+
+    def test_watcher_logs_new_warning_when_error_message_changes(self) -> None:
+        self.engine.sync_from_remote()
+        watcher = LocalSyncWatcher(self.engine, debounce_sec=0.02, retry_initial_backoff_sec=0.05)
+        err_503 = requests.HTTPError(
+            "503",
+            response=MagicMock(status_code=503, reason="Service Unavailable", headers={}),
+        )
+        err_500 = requests.HTTPError(
+            "500",
+            response=MagicMock(status_code=500, reason="Internal Server Error", headers={}),
+        )
+        with self.assertLogs("owncloud_sync.watcher", level="WARNING") as log_ctx:
+            watcher._log_retry_failure(err_503, "Push failed", "Still failing")
+            watcher._log_retry_failure(err_503, "Push failed", "Still failing")
+            watcher._log_retry_failure(err_500, "Push failed", "Still failing")
+        warnings = [r for r in log_ctx.records if r.levelno == logging.WARNING]
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("503", warnings[0].getMessage())
+        self.assertIn("500", warnings[1].getMessage())
+
+    def test_watcher_per_path_404_405_exponential_backoff_and_url_redaction(self) -> None:
+        """Per-path 404/405 errors back off exponentially, redact URLs/creds, and emit WARNING on error change."""
+        self.engine.sync_from_remote()
+        watcher = LocalSyncWatcher(
+            self.engine,
+            debounce_sec=0.02,
+            retry_initial_backoff_sec=0.08,
+            retry_max_backoff_sec=0.4,
+        )
+
+        poison = self.local_dir / "Docs" / "per_path_404_405.txt"
+        poison.parent.mkdir(parents=True, exist_ok=True)
+        poison.write_bytes(b"retry-me")
+        secret_url = "https://admin:SecretPass999@cloud.example.com/remote.php/dav/files/admin/Docs/per_path_404_405.txt"
+
+        attempt_times: list[float] = []
+        orig_upload = self.client.upload_file
+
+        def scripted_upload(rel_path: str, local_source: Path, **kwargs):
+            if rel_path == "/Docs/per_path_404_405.txt":
+                attempt_times.append(time.monotonic())
+                if len(attempt_times) <= 2:
+                    raise requests.HTTPError(
+                        f"404 Not Found for url: {secret_url}",
+                        response=MagicMock(status_code=404, reason="Not Found", headers={}),
+                    )
+                if len(attempt_times) == 3:
+                    raise requests.HTTPError(
+                        f"405 Method Not Allowed for url: {secret_url}",
+                        response=MagicMock(status_code=405, reason="Method Not Allowed", headers={}),
+                    )
+            return orig_upload(rel_path, local_source, **kwargs)
+
+        with (
+            self.assertLogs("owncloud_sync.watcher", level="WARNING") as log_ctx,
+            patch("owncloud_sync.watcher.Observer", return_value=MagicMock()),
+            patch.object(self.client, "upload_file", side_effect=scripted_upload),
+        ):
+            watcher.start()
+            try:
+                watcher.record_fs_path(poison)
+                deadline = time.monotonic() + 3.0
+                while "/Docs/per_path_404_405.txt" not in self.client.nodes and time.monotonic() < deadline:
+                    time.sleep(0.02)
+            finally:
+                watcher.stop()
+
+        self.assertIn("/Docs/per_path_404_405.txt", self.client.nodes)
+        self.assertEqual(len(attempt_times), 4)
+        gap1 = attempt_times[1] - attempt_times[0]
+        gap2 = attempt_times[2] - attempt_times[1]
+        gap3 = attempt_times[3] - attempt_times[2]
+        self.assertGreater(gap2, gap1)
+        self.assertGreater(gap3, gap2)
+
+        warnings = [r.getMessage() for r in log_ctx.records if r.levelno == logging.WARNING]
+        # 2 warnings: first 404 (second 404 suppressed), then changed error 405
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("404", warnings[0])
+        self.assertIn("405", warnings[1])
+        combined = "\n".join(warnings)
+        self.assertNotIn("SecretPass999", combined)
+        self.assertNotIn("cloud.example.com", combined)
+
+    def test_bug_watcher_move_fallback_with_500_dst_drops_src_deletion(self) -> None:
+        """
+        BUG EXPOSURE (watcher.py:896-905, engine.py:1528-1541): When a local move falls back
+        from MOVE (405) to upload+delete and uploading dst fails with 500, partial.failed_moves
+        is empty while partial.failed_paths has dst_rel. The watcher treats the move as
+        succeeded_moves and only retries dst_rel, leaving src_rel orphaned on remote!
+        """
+        self.client.server_put_file("/Docs/src_move.txt", b"payload")
+        self.engine.sync_from_remote()
+        self.engine._suppressed_paths.clear()
+
+        src = self.local_dir / "Docs" / "src_move.txt"
+        dst = self.local_dir / "Docs" / "dst_move.txt"
+        src.rename(dst)
+
+        watcher = LocalSyncWatcher(
+            self.engine,
+            debounce_sec=0.02,
+            retry_initial_backoff_sec=0.08,
+            retry_max_backoff_sec=0.2,
+        )
+        orig_upload = self.client.upload_file
+        fail_dst = [True]
+
+        def flaky_upload(rel_path: str, local_source: Path, **kwargs):
+            if rel_path == "/Docs/dst_move.txt" and fail_dst[0]:
+                raise requests.HTTPError(
+                    "500 Server Error",
+                    response=MagicMock(status_code=500, reason="Internal Server Error", headers={}),
+                )
+            return orig_upload(rel_path, local_source, **kwargs)
+
+        def move_405(src_rel: str, dst_rel: str, **kwargs):
+            raise requests.HTTPError(
+                "405 Method Not Allowed",
+                response=MagicMock(status_code=405, reason="Method Not Allowed", headers={}),
+            )
+
+        with (
+            self.assertLogs("owncloud_sync.watcher", level="WARNING"),
+            patch("owncloud_sync.watcher.Observer", return_value=MagicMock()),
+            patch.object(self.client, "move", side_effect=move_405),
+            patch.object(self.client, "upload_file", side_effect=flaky_upload),
+        ):
+            watcher.start()
+            try:
+                watcher.record_fs_move(src, dst)
+                time.sleep(0.12)
+                fail_dst[0] = False
+                deadline = time.monotonic() + 2.0
+                while "/Docs/dst_move.txt" not in self.client.nodes and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                time.sleep(0.05)
+            finally:
+                watcher.stop()
+
+        self.assertIn("/Docs/dst_move.txt", self.client.nodes)
+        self.assertNotIn("/Docs/src_move.txt", self.client.nodes)
+
+    def test_bug_watcher_periodic_reconcile_hits_per_path_backoff_and_triggers_global_backoff(self) -> None:
+        """
+        BUG EXPOSURE (watcher.py:864-873, 958-989): When periodic_reconcile_interval_sec fires
+        while a poison path is in per-path backoff, reconcile_local_untracked() retries the poison
+        path, raises 500, and _log_retry_failure() sets global _retry_not_before, blocking healthy edits.
+        """
+        self.engine.sync_from_remote()
+        watcher = LocalSyncWatcher(
+            self.engine,
+            debounce_sec=0.02,
+            retry_initial_backoff_sec=0.5,
+            retry_max_backoff_sec=1.0,
+            periodic_reconcile_interval_sec=0.08,
+        )
+        poison = self.local_dir / "Docs" / "poison_500.txt"
+        poison.parent.mkdir(parents=True, exist_ok=True)
+        poison.write_bytes(b"poison")
+
+        orig_upload = self.client.upload_file
+
+        def fail_poison(rel_path: str, local_source: Path, **kwargs):
+            if rel_path == "/Docs/poison_500.txt":
+                raise requests.HTTPError(
+                    "500 Server Error",
+                    response=MagicMock(status_code=500, reason="Internal Server Error", headers={}),
+                )
+            return orig_upload(rel_path, local_source, **kwargs)
+
+        healthy = self.local_dir / "Docs" / "healthy_during_reconcile.txt"
+        with (
+            self.assertLogs("owncloud_sync.watcher", level="WARNING"),
+            patch("owncloud_sync.watcher.Observer", return_value=MagicMock()),
+            patch.object(self.client, "upload_file", side_effect=fail_poison),
+        ):
+            watcher.start()
+            try:
+                watcher.record_fs_path(poison)
+                # Wait for initial failure + periodic reconcile interval to elapse
+                deadline = time.monotonic() + 1.0
+                while watcher.pending_event_count() == 0 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                time.sleep(0.25)
+                self.assertEqual(watcher._retry_not_before, 0.0)
+                healthy.write_bytes(b"healthy")
+                watcher.record_fs_path(healthy)
+                deadline = time.monotonic() + 0.5
+                while "/Docs/healthy_during_reconcile.txt" not in self.client.nodes and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertIn("/Docs/healthy_during_reconcile.txt", self.client.nodes)
+            finally:
+                watcher.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
