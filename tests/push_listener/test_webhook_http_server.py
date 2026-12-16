@@ -160,6 +160,8 @@ class WebhookHttpServerEngineTest(SyncEngineTestCase):
                 self.assertIn("files_moved_locally", stats)
                 self.assertIn("files_moved_remotely", stats)
                 self.assertIn("chunked_uploads", stats)
+                self.assertEqual(stats["active_file_errors"], 0)
+                self.assertEqual(stats["failing_files"], [])
 
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/notify?source=cron",
@@ -295,6 +297,73 @@ class WebhookHttpServerEngineTest(SyncEngineTestCase):
                 self.assertIn(b"Connection: close", response)
         finally:
             server.stop()
+
+    def test_errors_endpoint_and_stats_failing_files_summary_without_secret_leaks(self) -> None:
+        """GET /errors and GET /stats expose failing paths, hints, and retry queues without leaking secrets."""
+        secret_url = "https://alice:SecretPw999@cloud.example.com/dav/spaces/1111-secret-space/file.txt"
+        self.engine._record_path_error(
+            "/Wiki/broken.md",
+            operation="upload",
+            direction="local_to_remote",
+            exc=RuntimeError(f"Failed for url: {secret_url}"),
+            category="retryable",
+        )
+
+        server = WebhookAndHealthServer(
+            self.config,
+            self.engine,
+            on_trigger=lambda _: None,
+            errors_provider=lambda: {
+                **self.engine.get_error_report(),
+                "remote_connected": True,
+                "last_error": None,
+                "deferred_local_retries": [
+                    {"path": "/Wiki/broken.md", "is_move": False, "attempts": 2, "retry_in_sec": 12.5}
+                ],
+            },
+        )
+        server.start()
+        try:
+            port = server._server.server_port
+            with urlopen_local(f"http://127.0.0.1:{port}/stats") as resp:
+                self.assertEqual(resp.status, 200)
+                stats = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(stats["active_file_errors"], 1)
+            self.assertEqual(len(stats["failing_files"]), 1)
+            self.assertEqual(stats["failing_files"][0]["path"], "/Wiki/broken.md")
+
+            with urlopen_local(f"http://127.0.0.1:{port}/errors") as resp:
+                self.assertEqual(resp.status, 200)
+                raw_errors = resp.read().decode("utf-8")
+                err_data = json.loads(raw_errors)
+            self.assertEqual(err_data["status"], "ok")
+            self.assertEqual(err_data["active_error_count"], 1)
+            self.assertEqual(err_data["active_errors"][0]["path"], "/Wiki/broken.md")
+            self.assertEqual(err_data["active_errors"][0]["operation"], "upload")
+            self.assertEqual(err_data["deferred_local_retries"][0]["attempts"], 2)
+            self.assertNotIn("SecretPw999", raw_errors)
+            self.assertNotIn("1111-secret-space", raw_errors)
+            self.assertNotIn(self.config.password, raw_errors)
+            self.assertNotIn(self.config.webhook_secret or "", raw_errors)
+        finally:
+            server.stop()
+
+        # Fallback when errors_provider raises
+        server_err = WebhookAndHealthServer(
+            self.config,
+            self.engine,
+            on_trigger=lambda _: None,
+            errors_provider=lambda: (_ for _ in ()).throw(RuntimeError("provider boom")),
+        )
+        server_err.start()
+        try:
+            port_err = server_err._server.server_port
+            with urlopen_local(f"http://127.0.0.1:{port_err}/errors") as resp:
+                self.assertEqual(resp.status, 200)
+                fallback = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(fallback["active_error_count"], 1)
+        finally:
+            server_err.stop()
 
 
 class WebhookHttpServerSeededTest(SeededEngineTestCase):

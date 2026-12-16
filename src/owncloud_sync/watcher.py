@@ -761,6 +761,34 @@ class LocalSyncWatcher:
                 1 if self._overflow_last_seen is not None else 0
             )
 
+    def get_pending_retry_details(self, *, limit: int = 50) -> list[dict[str, object]]:
+        """Returns per-path retry backoff state for pending paths and moves."""
+        now = time.monotonic()
+        details: list[dict[str, object]] = []
+        with self._lock:
+            for key, (attempts, not_before) in self._path_retry_state.items():
+                if key in self._pending_moves:
+                    src_rel, _ = self._pending_moves[key]
+                    details.append(
+                        {
+                            "path": f"{src_rel} -> {key}",
+                            "is_move": True,
+                            "attempts": attempts,
+                            "retry_in_sec": round(max(0.0, not_before - now), 1),
+                        }
+                    )
+                elif key in self._pending:
+                    details.append(
+                        {
+                            "path": key,
+                            "is_move": False,
+                            "attempts": attempts,
+                            "retry_in_sec": round(max(0.0, not_before - now), 1),
+                        }
+                    )
+        details.sort(key=lambda item: (float(item["retry_in_sec"]), str(item["path"])))
+        return details[:limit]
+
     def flush_now(self) -> int:
         """Immediately flushes all pending local filesystem events (useful for testing/shutdown)."""
         if not self.engine.config.allows_local_to_remote:

@@ -698,9 +698,16 @@ class BackoffAndRetriesEngineTest(SyncEngineTestCase):
         self.assertNotIn("SECRET_1", watcher_sanitized)
         self.assertNotIn("SECRET_2", watcher_sanitized)
 
-    def test_watcher_per_path_http_500_backoff_does_not_block_healthy_edits(self) -> None:
-        """A single HTTP 500 path backs off per-path while healthy siblings & subsequent edits sync immediately."""
+    def test_watcher_per_path_http_500_backoff_isolates_edits_and_preserves_move_fallback(self) -> None:
+        """
+        1. A single HTTP 500 path backs off per-path while healthy siblings & subsequent edits sync immediately.
+        2. When a local move falls back from MOVE (405) to upload+delete and dst fails with 500, both src and dst
+           are retried together so src is deleted from remote once dst succeeds.
+        """
+        self.client.server_put_file("/Docs/src_move.txt", b"payload")
         self.engine.sync_from_remote()
+        self.engine._suppressed_paths.clear()
+
         watcher = LocalSyncWatcher(
             self.engine,
             debounce_sec=0.02,
@@ -760,9 +767,64 @@ class BackoffAndRetriesEngineTest(SyncEngineTestCase):
             finally:
                 watcher.stop()
 
-    def test_watcher_logs_new_warning_when_error_message_changes(self) -> None:
+        # Move fallback (405) + dst upload 500 -> retry deletes src_move.txt once dst_move.txt succeeds
+        src = self.local_dir / "Docs" / "src_move.txt"
+        dst = self.local_dir / "Docs" / "dst_move.txt"
+        src.rename(dst)
+        watcher2 = LocalSyncWatcher(
+            self.engine,
+            debounce_sec=0.02,
+            retry_initial_backoff_sec=0.08,
+            retry_max_backoff_sec=0.2,
+        )
+        fail_dst = [True]
+
+        def flaky_move_upload(rel_path: str, local_source: Path, **kwargs):
+            if rel_path == "/Docs/dst_move.txt" and fail_dst[0]:
+                raise requests.HTTPError(
+                    "500 Server Error",
+                    response=MagicMock(status_code=500, reason="Internal Server Error", headers={}),
+                )
+            return orig_upload(rel_path, local_source, **kwargs)
+
+        def move_405(src_rel: str, dst_rel: str, **kwargs):
+            raise requests.HTTPError(
+                "405 Method Not Allowed",
+                response=MagicMock(status_code=405, reason="Method Not Allowed", headers={}),
+            )
+
+        with (
+            self.assertLogs("owncloud_sync.watcher", level="WARNING"),
+            patch("owncloud_sync.watcher.Observer", return_value=MagicMock()),
+            patch.object(self.client, "move", side_effect=move_405),
+            patch.object(self.client, "upload_file", side_effect=flaky_move_upload),
+        ):
+            watcher2.start()
+            try:
+                watcher2.record_fs_move(src, dst)
+                time.sleep(0.12)
+                fail_dst[0] = False
+                deadline = time.monotonic() + 2.0
+                while "/Docs/dst_move.txt" not in self.client.nodes and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                time.sleep(0.05)
+            finally:
+                watcher2.stop()
+
+        self.assertIn("/Docs/dst_move.txt", self.client.nodes)
+        self.assertNotIn("/Docs/src_move.txt", self.client.nodes)
+
+    def test_watcher_per_path_404_405_exponential_backoff_changed_warning_and_redaction(self) -> None:
+        """Per-path 404/405 and global retry logs back off exponentially, redact secrets, and warn on error change."""
         self.engine.sync_from_remote()
-        watcher = LocalSyncWatcher(self.engine, debounce_sec=0.02, retry_initial_backoff_sec=0.05)
+        watcher = LocalSyncWatcher(
+            self.engine,
+            debounce_sec=0.02,
+            retry_initial_backoff_sec=0.08,
+            retry_max_backoff_sec=0.4,
+        )
+
+        # Direct _log_retry_failure changed-error warning check
         err_503 = requests.HTTPError(
             "503",
             response=MagicMock(status_code=503, reason="Service Unavailable", headers={}),
@@ -771,24 +833,15 @@ class BackoffAndRetriesEngineTest(SyncEngineTestCase):
             "500",
             response=MagicMock(status_code=500, reason="Internal Server Error", headers={}),
         )
-        with self.assertLogs("owncloud_sync.watcher", level="WARNING") as log_ctx:
+        with self.assertLogs("owncloud_sync.watcher", level="WARNING") as direct_logs:
             watcher._log_retry_failure(err_503, "Push failed", "Still failing")
             watcher._log_retry_failure(err_503, "Push failed", "Still failing")
             watcher._log_retry_failure(err_500, "Push failed", "Still failing")
-        warnings = [r for r in log_ctx.records if r.levelno == logging.WARNING]
-        self.assertEqual(len(warnings), 2)
-        self.assertIn("503", warnings[0].getMessage())
-        self.assertIn("500", warnings[1].getMessage())
-
-    def test_watcher_per_path_404_405_exponential_backoff_and_url_redaction(self) -> None:
-        """Per-path 404/405 errors back off exponentially, redact URLs/creds, and emit WARNING on error change."""
-        self.engine.sync_from_remote()
-        watcher = LocalSyncWatcher(
-            self.engine,
-            debounce_sec=0.02,
-            retry_initial_backoff_sec=0.08,
-            retry_max_backoff_sec=0.4,
-        )
+        direct_warnings = [r for r in direct_logs.records if r.levelno == logging.WARNING]
+        self.assertEqual(len(direct_warnings), 2)
+        self.assertIn("503", direct_warnings[0].getMessage())
+        self.assertIn("500", direct_warnings[1].getMessage())
+        watcher._record_retry_success()
 
         poison = self.local_dir / "Docs" / "per_path_404_405.txt"
         poison.parent.mkdir(parents=True, exist_ok=True)
@@ -844,71 +897,8 @@ class BackoffAndRetriesEngineTest(SyncEngineTestCase):
         self.assertNotIn("SecretPass999", combined)
         self.assertNotIn("cloud.example.com", combined)
 
-    def test_bug_watcher_move_fallback_with_500_dst_drops_src_deletion(self) -> None:
-        """
-        BUG EXPOSURE (watcher.py:896-905, engine.py:1528-1541): When a local move falls back
-        from MOVE (405) to upload+delete and uploading dst fails with 500, partial.failed_moves
-        is empty while partial.failed_paths has dst_rel. The watcher treats the move as
-        succeeded_moves and only retries dst_rel, leaving src_rel orphaned on remote!
-        """
-        self.client.server_put_file("/Docs/src_move.txt", b"payload")
-        self.engine.sync_from_remote()
-        self.engine._suppressed_paths.clear()
-
-        src = self.local_dir / "Docs" / "src_move.txt"
-        dst = self.local_dir / "Docs" / "dst_move.txt"
-        src.rename(dst)
-
-        watcher = LocalSyncWatcher(
-            self.engine,
-            debounce_sec=0.02,
-            retry_initial_backoff_sec=0.08,
-            retry_max_backoff_sec=0.2,
-        )
-        orig_upload = self.client.upload_file
-        fail_dst = [True]
-
-        def flaky_upload(rel_path: str, local_source: Path, **kwargs):
-            if rel_path == "/Docs/dst_move.txt" and fail_dst[0]:
-                raise requests.HTTPError(
-                    "500 Server Error",
-                    response=MagicMock(status_code=500, reason="Internal Server Error", headers={}),
-                )
-            return orig_upload(rel_path, local_source, **kwargs)
-
-        def move_405(src_rel: str, dst_rel: str, **kwargs):
-            raise requests.HTTPError(
-                "405 Method Not Allowed",
-                response=MagicMock(status_code=405, reason="Method Not Allowed", headers={}),
-            )
-
-        with (
-            self.assertLogs("owncloud_sync.watcher", level="WARNING"),
-            patch("owncloud_sync.watcher.Observer", return_value=MagicMock()),
-            patch.object(self.client, "move", side_effect=move_405),
-            patch.object(self.client, "upload_file", side_effect=flaky_upload),
-        ):
-            watcher.start()
-            try:
-                watcher.record_fs_move(src, dst)
-                time.sleep(0.12)
-                fail_dst[0] = False
-                deadline = time.monotonic() + 2.0
-                while "/Docs/dst_move.txt" not in self.client.nodes and time.monotonic() < deadline:
-                    time.sleep(0.02)
-                time.sleep(0.05)
-            finally:
-                watcher.stop()
-
-        self.assertIn("/Docs/dst_move.txt", self.client.nodes)
-        self.assertNotIn("/Docs/src_move.txt", self.client.nodes)
-
-    def test_bug_watcher_periodic_reconcile_hits_per_path_backoff_and_triggers_global_backoff(self) -> None:
-        """
-        BUG EXPOSURE (watcher.py:864-873, 958-989): When periodic_reconcile_interval_sec fires
-        while a poison path is in per-path backoff, reconcile_local_untracked() retries the poison
-        path, raises 500, and _log_retry_failure() sets global _retry_not_before, blocking healthy edits.
-        """
+    def test_watcher_periodic_reconcile_skips_backed_off_paths_without_global_backoff(self) -> None:
+        """Periodic local reconciliation skips per-path backed-off paths so healthy edits are never globally blocked."""
         self.engine.sync_from_remote()
         watcher = LocalSyncWatcher(
             self.engine,
@@ -940,7 +930,6 @@ class BackoffAndRetriesEngineTest(SyncEngineTestCase):
             watcher.start()
             try:
                 watcher.record_fs_path(poison)
-                # Wait for initial failure + periodic reconcile interval to elapse
                 deadline = time.monotonic() + 1.0
                 while watcher.pending_event_count() == 0 and time.monotonic() < deadline:
                     time.sleep(0.01)
@@ -954,6 +943,45 @@ class BackoffAndRetriesEngineTest(SyncEngineTestCase):
                 self.assertIn("/Docs/healthy_during_reconcile.txt", self.client.nodes)
             finally:
                 watcher.stop()
+
+    def test_watcher_get_pending_retry_details_sorting_clamping_limit_and_clear(self) -> None:
+        """Verifies retry detail reporting, sorting, 0.0 clamping, limit slicing, orphan omission, and clear."""
+        self.engine.sync_from_remote()
+        watcher = LocalSyncWatcher(self.engine, debounce_sec=0.02, retry_initial_backoff_sec=0.5)
+        now = time.monotonic()
+        with watcher._lock:
+            watcher._pending["/Docs/retry_me.md"] = now
+            watcher._path_retry_state["/Docs/retry_me.md"] = (3, now + 10.0)
+            watcher._pending_moves["/Docs/dst.md"] = ("/Docs/src.md", now)
+            watcher._path_retry_state["/Docs/dst.md"] = (2, now + 5.0)
+            watcher._pending["/Docs/z_past.md"] = now
+            watcher._path_retry_state["/Docs/z_past.md"] = (1, now - 5.0)
+            watcher._pending["/Docs/a_past.md"] = now
+            watcher._path_retry_state["/Docs/a_past.md"] = (2, now - 1.0)
+            # Stale retry state without matching _pending/_pending_moves entry must be omitted
+            watcher._path_retry_state["/Docs/orphaned.md"] = (1, now + 3.0)
+
+        details = watcher.get_pending_retry_details()
+        self.assertEqual(len(details), 4)
+        self.assertEqual(details[0]["path"], "/Docs/a_past.md")
+        self.assertEqual(details[0]["retry_in_sec"], 0.0)
+        self.assertEqual(details[1]["path"], "/Docs/z_past.md")
+        self.assertEqual(details[1]["retry_in_sec"], 0.0)
+        self.assertEqual(details[2]["path"], "/Docs/src.md -> /Docs/dst.md")
+        self.assertTrue(details[2]["is_move"])
+        self.assertEqual(details[2]["attempts"], 2)
+        self.assertGreater(float(details[2]["retry_in_sec"]), 0.0)
+        self.assertEqual(details[3]["path"], "/Docs/retry_me.md")
+        self.assertFalse(details[3]["is_move"])
+        self.assertEqual(details[3]["attempts"], 3)
+
+        limited = watcher.get_pending_retry_details(limit=2)
+        self.assertEqual(len(limited), 2)
+        self.assertEqual(limited[0]["path"], "/Docs/a_past.md")
+        self.assertEqual(limited[1]["path"], "/Docs/z_past.md")
+
+        watcher.notify_remote_reconnected()
+        self.assertEqual(watcher.get_pending_retry_details(), [])
 
 
 if __name__ == "__main__":

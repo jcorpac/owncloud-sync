@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import json
 import logging
 import os
 import re
@@ -9,6 +10,8 @@ import shutil
 import threading
 import time
 import uuid
+import xml.etree.ElementTree as ET
+from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,6 +41,38 @@ PERMANENT_FILE_HTTP_ERRORS = frozenset({400, 403, 409, 413, 415, 422, 423})
 # to MAX_CONSECUTIVE_DEFERRED_PATH_ERRORS consecutive failures.
 RETRYABLE_SINGLE_PATH_HTTP_ERRORS = frozenset({404, 405, 500})
 MAX_CONSECUTIVE_DEFERRED_PATH_ERRORS = 3
+MAX_TRACKED_PATH_ERRORS = 100
+MAX_RECENT_ERROR_HISTORY = 50
+
+
+@dataclass
+class PathErrorRecord:
+    rel_path: str
+    operation: str
+    direction: str
+    error: str
+    status_code: int | None
+    category: str
+    hint: str
+    first_seen_at: float
+    last_seen_at: float
+    count: int = 1
+    retryable: bool = True
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "path": self.rel_path,
+            "operation": self.operation,
+            "direction": self.direction,
+            "status_code": self.status_code,
+            "category": self.category,
+            "retryable": self.retryable,
+            "error": self.error,
+            "hint": self.hint,
+            "count": self.count,
+            "first_seen_at": self.first_seen_at,
+            "last_seen_at": self.last_seen_at,
+        }
 
 
 @dataclass
@@ -137,6 +172,9 @@ class SyncEngine:
         self._batch_had_precondition_failure: bool = False
         self._remote_walk_deferred: _DeferredBatchTracker | None = None
         self._last_partial_local_failure: PartialLocalBatchFailure | None = None
+        self._path_errors_lock = threading.Lock()
+        self._active_path_errors: dict[str, PathErrorRecord] = {}
+        self._recent_error_history: deque[dict[str, object]] = deque(maxlen=MAX_RECENT_ERROR_HISTORY)
 
         self.config.local_dir.mkdir(parents=True, exist_ok=True)
 
@@ -168,14 +206,207 @@ class SyncEngine:
             return partial
 
     @staticmethod
-    def _format_isolated_file_error(exc: Exception) -> str:
+    def _sanitize_error_detail(text: str) -> str:
+        """Redacts URLs, credentials, Space IDs, and user WebDAV roots, then truncates cleanly."""
+        cleaned = re.sub(r"\s+(?:for|with)\s+url:\s+\S+", "", text, flags=re.IGNORECASE)
+        cleaned = re.sub(r"(?:https?|wss?)://[^\s'\")]+", "<redacted-url>", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"/dav/spaces/[^\s'\"/]+", "/dav/spaces/<redacted>", cleaned)
+        cleaned = re.sub(r"/remote\.php/dav/files/[^\s'\"/]+", "/remote.php/dav/files/<redacted>", cleaned)
+        cleaned = re.sub(r"/remote\.php/dav/uploads/[^\s'\"/]+", "/remote.php/dav/uploads/<redacted>", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if len(cleaned) > 200:
+            return cleaned[:197].rstrip() + "..."
+        return cleaned
+
+    @classmethod
+    def _extract_http_error_detail(cls, response: object) -> str:
+        """Extracts sanitized SabreDAV XML, JSON, or plain-text error detail from an HTTP response."""
+        raw_body = getattr(response, "text", None)
+        if not isinstance(raw_body, str) or not raw_body.strip():
+            return ""
+        stripped = raw_body.strip()[:8192]
+        if stripped.startswith("<"):
+            head = stripped[:64].lower()
+            if "<!doctype html" in head or "<html" in head:
+                return ""
+            try:
+                root = ET.fromstring(stripped)
+            except ET.ParseError:
+                return ""
+            exc_name = ""
+            msg = ""
+            for elem in root.iter():
+                tag = elem.tag.rsplit("}", 1)[-1].lower()
+                text = (elem.text or "").strip()
+                if not text:
+                    continue
+                if tag == "exception" and not exc_name:
+                    exc_name = text
+                elif tag == "message" and not msg:
+                    msg = text
+            combined = f"{exc_name}: {msg}" if (exc_name and msg) else (msg or exc_name)
+            return cls._sanitize_error_detail(combined) if combined else ""
+        if stripped.startswith("{"):
+            try:
+                data = json.loads(stripped)
+            except ValueError:
+                return ""
+            if isinstance(data, dict):
+                err_val = data.get("error")
+                if isinstance(err_val, dict):
+                    msg = str(err_val.get("message") or err_val.get("code") or "").strip()
+                    return cls._sanitize_error_detail(msg) if msg else ""
+                if isinstance(err_val, str) and err_val.strip():
+                    return cls._sanitize_error_detail(err_val)
+                msg_val = data.get("message")
+                if isinstance(msg_val, str) and msg_val.strip():
+                    return cls._sanitize_error_detail(msg_val)
+            return ""
+        return cls._sanitize_error_detail(stripped)
+
+    @classmethod
+    def _format_isolated_file_error(cls, exc: Exception) -> str:
         """Formats an isolated per-file error concisely without leaking credentials or full server URLs."""
         if isinstance(exc, requests.HTTPError) and exc.response is not None:
             reason = (exc.response.reason or "").strip()
-            return f"HTTP {exc.response.status_code} ({reason})" if reason else f"HTTP {exc.response.status_code}"
-        text = re.sub(r"\s+(?:for|with)\s+url:\s+\S+", "", str(exc), flags=re.IGNORECASE)
-        text = re.sub(r"(?:https?|wss?)://[^\s'\")]+", "<redacted-url>", text, flags=re.IGNORECASE)
-        return f"{type(exc).__name__}: {text.strip()}"
+            base = f"HTTP {exc.response.status_code} ({reason})" if reason else f"HTTP {exc.response.status_code}"
+            detail = cls._extract_http_error_detail(exc.response)
+            return f"{base} - {detail}" if detail else base
+        text = cls._sanitize_error_detail(str(exc))
+        return f"{type(exc).__name__}: {text}"
+
+    @staticmethod
+    def _troubleshooting_hint(exc: Exception) -> str:
+        """Returns a concise, actionable troubleshooting hint for common sync failures."""
+        if isinstance(exc, requests.HTTPError) and exc.response is not None:
+            code = exc.response.status_code
+            hints = {
+                400: "Server rejected the request as malformed; check filename characters or path encoding.",
+                401: "Authentication failed; verify OWNCLOUD_USERNAME and OWNCLOUD_PASSWORD / app token.",
+                403: "Permission denied on server; check user/Space permissions or server security rules.",
+                404: "Path or parent collection was not found on server; check if it was moved/deleted remotely.",
+                405: "WebDAV method not allowed for this path; check if a file/folder type conflict exists.",
+                409: "Server conflict (often missing parent folder or type mismatch); will retry parent creation.",
+                412: "Remote ETag changed concurrently (conflict); will fetch remote state to resolve.",
+                413: "File exceeds server/proxy upload size limit; adjust SYNC_UPLOAD_CHUNK_SIZE_MB or proxy client_max_body_size.",
+                415: "Server rejected the media/content type for this file.",
+                422: "Server validation failed (e.g., forbidden filename, symlink, or invalid metadata).",
+                423: "File is locked on the server (WebDAV lock or open editor session); close remote lock and retry.",
+                429: "Rate-limited by server or reverse proxy; backing off automatically.",
+                500: "Server-side internal error for this path; check ownCloud/oCIS server logs for storage, permissions, or database errors.",
+                502: "Reverse proxy bad gateway; check upstream ownCloud/oCIS server health.",
+                503: "Server temporarily unavailable or in maintenance mode; will retry automatically.",
+                504: "Gateway timeout; large file or slow server storage timed out.",
+                507: "Insufficient storage quota or disk space on the ownCloud/oCIS server.",
+            }
+            return hints.get(code, f"Server returned HTTP {code}; check ownCloud/oCIS server logs.")
+        if isinstance(exc, WebDAVProtocolError):
+            return "WebDAV integrity/protocol check failed (size, checksum, or XML mismatch); will retry."
+        if isinstance(exc, requests.Timeout):
+            return "Request timed out; check network latency or increase OWNCLOUD_TIMEOUT_SEC."
+        if isinstance(exc, requests.ConnectionError):
+            return "Network connection to ownCloud failed; check DNS, TLS, and server reachability."
+        if isinstance(exc, PermissionError):
+            return "Local filesystem permission denied or file locked (e.g., by SMB client); check PUID/PGID and file locks."
+        if isinstance(exc, OSError):
+            return "Local NAS filesystem I/O error; check disk space, mount health, and permissions."
+        return "Check container logs for details."
+
+    def _record_path_error(
+        self,
+        rel_path: str,
+        *,
+        operation: str,
+        direction: str,
+        exc: Exception,
+        category: str,
+    ) -> PathErrorRecord:
+        status_code = (
+            exc.response.status_code
+            if isinstance(exc, requests.HTTPError) and exc.response is not None
+            else None
+        )
+        error_text = self._format_isolated_file_error(exc)
+        hint = self._troubleshooting_hint(exc)
+        retryable = category != "isolated"
+        now = time.time()
+        with self._path_errors_lock:
+            existing = self._active_path_errors.get(rel_path)
+            if existing is not None:
+                existing.operation = operation
+                existing.direction = direction
+                existing.error = error_text
+                existing.status_code = status_code
+                existing.category = category
+                existing.hint = hint
+                existing.last_seen_at = now
+                existing.count += 1
+                existing.retryable = retryable
+                record = existing
+            else:
+                if len(self._active_path_errors) >= MAX_TRACKED_PATH_ERRORS:
+                    oldest_key = min(
+                        self._active_path_errors,
+                        key=lambda k: self._active_path_errors[k].last_seen_at,
+                    )
+                    del self._active_path_errors[oldest_key]
+                record = PathErrorRecord(
+                    rel_path=rel_path,
+                    operation=operation,
+                    direction=direction,
+                    error=error_text,
+                    status_code=status_code,
+                    category=category,
+                    hint=hint,
+                    first_seen_at=now,
+                    last_seen_at=now,
+                    count=1,
+                    retryable=retryable,
+                )
+                self._active_path_errors[rel_path] = record
+            self._recent_error_history.append(
+                {
+                    "timestamp": now,
+                    "path": rel_path,
+                    "operation": operation,
+                    "direction": direction,
+                    "status_code": status_code,
+                    "category": category,
+                    "error": error_text,
+                    "hint": hint,
+                }
+            )
+        return record
+
+    def _clear_path_error(self, rel_path: str) -> None:
+        with self._path_errors_lock:
+            self._active_path_errors.pop(rel_path, None)
+
+    def active_error_count(self) -> int:
+        with self._path_errors_lock:
+            return len(self._active_path_errors)
+
+    def get_active_errors_summary(self, *, limit: int = 20) -> list[dict[str, object]]:
+        with self._path_errors_lock:
+            records = sorted(
+                self._active_path_errors.values(),
+                key=lambda r: (-r.last_seen_at, r.rel_path),
+            )
+            return [r.to_dict() for r in records[:limit]]
+
+    def get_error_report(self, *, max_active: int = 50, max_recent: int = 50) -> dict[str, object]:
+        with self._path_errors_lock:
+            records = sorted(
+                self._active_path_errors.values(),
+                key=lambda r: (-r.last_seen_at, r.rel_path),
+            )
+            active_count = len(self._active_path_errors)
+            recent = list(reversed(self._recent_error_history))[:max_recent]
+            return {
+                "active_error_count": active_count,
+                "active_errors": [r.to_dict() for r in records[:max_active]],
+                "recent_errors": recent,
+            }
 
     def _prune_expired_suppressions_locked(self, now: float) -> None:
         if (
@@ -433,10 +664,18 @@ class SyncEngine:
                             if self._is_isolatable_file_error(exc):
                                 self.stats.file_errors += 1
                                 has_walk_errors = True
-                                logger.warning(
-                                    "Skipping failed local removal for remotely deleted path %s: %s",
+                                rec = self._record_path_error(
                                     entry.rel_path,
-                                    self._format_isolated_file_error(exc),
+                                    operation="local_remove",
+                                    direction="remote_to_local",
+                                    exc=exc,
+                                    category="isolated",
+                                )
+                                logger.warning(
+                                    "Skipping failed local removal for remotely deleted path %s: %s (%s)",
+                                    entry.rel_path,
+                                    rec.error,
+                                    rec.hint,
                                 )
                                 anc = StateDB.parent_of(entry.rel_path)
                                 while anc is not None:
@@ -447,10 +686,18 @@ class SyncEngine:
                                 and self._remote_walk_deferred is not None
                             ):
                                 has_walk_errors = True
-                                logger.warning(
-                                    "Remote deletion reconciliation failed on %s (%s); continuing healthy siblings.",
+                                rec = self._record_path_error(
                                     entry.rel_path,
-                                    self._format_isolated_file_error(exc),
+                                    operation="local_remove",
+                                    direction="remote_to_local",
+                                    exc=exc,
+                                    category="retryable",
+                                )
+                                logger.warning(
+                                    "Remote deletion reconciliation failed on %s (%s); continuing healthy siblings. Hint: %s",
+                                    entry.rel_path,
+                                    rec.error,
+                                    rec.hint,
                                 )
                                 anc = StateDB.parent_of(entry.rel_path)
                                 while anc is not None:
@@ -462,6 +709,19 @@ class SyncEngine:
                                 ):
                                     raise
                             else:
+                                rec = self._record_path_error(
+                                    entry.rel_path,
+                                    operation="local_remove",
+                                    direction="remote_to_local",
+                                    exc=exc,
+                                    category="transient",
+                                )
+                                logger.warning(
+                                    "Remote deletion reconciliation failed on %s (%s). Hint: %s",
+                                    entry.rel_path,
+                                    rec.error,
+                                    rec.hint,
+                                )
                                 raise
                         else:
                             if self._remote_walk_deferred is not None:
@@ -483,6 +743,7 @@ class SyncEngine:
                             local_mtime=stat_mtime,
                             local_size=0,
                         )
+                        self._clear_path_error(rel_dir)
                 if (
                     self._remote_walk_uploaded_parents
                     and not self._batch_had_precondition_failure
@@ -607,20 +868,36 @@ class SyncEngine:
                     if self._is_isolatable_file_error(exc):
                         self.stats.file_errors += 1
                         has_child_errors = True
-                        logger.warning(
-                            "Skipping remote directory %s due to isolated error: %s",
+                        rec = self._record_path_error(
                             child.rel_path,
-                            self._format_isolated_file_error(exc),
+                            operation="propfind",
+                            direction="remote_to_local",
+                            exc=exc,
+                            category="isolated",
+                        )
+                        logger.warning(
+                            "Skipping remote directory %s due to isolated error: %s (%s)",
+                            child.rel_path,
+                            rec.error,
+                            rec.hint,
                         )
                     elif (
                         self._is_retryable_single_path_error(exc)
                         and self._remote_walk_deferred is not None
                     ):
                         has_child_errors = True
-                        logger.warning(
-                            "Remote sync failed on directory %s (%s); continuing healthy siblings.",
+                        rec = self._record_path_error(
                             child.rel_path,
-                            self._format_isolated_file_error(exc),
+                            operation="propfind",
+                            direction="remote_to_local",
+                            exc=exc,
+                            category="retryable",
+                        )
+                        logger.warning(
+                            "Remote sync failed on directory %s (%s); continuing healthy siblings. Hint: %s",
+                            child.rel_path,
+                            rec.error,
+                            rec.hint,
                         )
                         assert isinstance(exc, requests.RequestException)
                         if self._remote_walk_deferred.record_failure(
@@ -628,6 +905,20 @@ class SyncEngine:
                         ):
                             raise
                     else:
+                        if isinstance(exc, requests.RequestException):
+                            rec = self._record_path_error(
+                                child.rel_path,
+                                operation="propfind",
+                                direction="remote_to_local",
+                                exc=exc,
+                                category="transient",
+                            )
+                            logger.warning(
+                                "Remote sync failed on directory %s (%s). Hint: %s",
+                                child.rel_path,
+                                rec.error,
+                                rec.hint,
+                            )
                         raise
             else:
                 try:
@@ -636,20 +927,36 @@ class SyncEngine:
                     if self._is_isolatable_file_error(exc):
                         self.stats.file_errors += 1
                         has_child_errors = True
-                        logger.warning(
-                            "Skipping remote file %s due to isolated error: %s",
+                        rec = self._record_path_error(
                             child.rel_path,
-                            self._format_isolated_file_error(exc),
+                            operation="sync_file",
+                            direction="remote_to_local",
+                            exc=exc,
+                            category="isolated",
+                        )
+                        logger.warning(
+                            "Skipping remote file %s due to isolated error: %s (%s)",
+                            child.rel_path,
+                            rec.error,
+                            rec.hint,
                         )
                     elif (
                         self._is_retryable_single_path_error(exc)
                         and self._remote_walk_deferred is not None
                     ):
                         has_child_errors = True
-                        logger.warning(
-                            "Remote sync failed on file %s (%s); continuing healthy siblings.",
+                        rec = self._record_path_error(
                             child.rel_path,
-                            self._format_isolated_file_error(exc),
+                            operation="sync_file",
+                            direction="remote_to_local",
+                            exc=exc,
+                            category="retryable",
+                        )
+                        logger.warning(
+                            "Remote sync failed on file %s (%s); continuing healthy siblings. Hint: %s",
+                            child.rel_path,
+                            rec.error,
+                            rec.hint,
                         )
                         assert isinstance(exc, requests.RequestException)
                         if self._remote_walk_deferred.record_failure(
@@ -657,6 +964,19 @@ class SyncEngine:
                         ):
                             raise
                     else:
+                        rec = self._record_path_error(
+                            child.rel_path,
+                            operation="sync_file",
+                            direction="remote_to_local",
+                            exc=exc,
+                            category="transient",
+                        )
+                        logger.warning(
+                            "Remote sync failed on file %s (%s). Hint: %s",
+                            child.rel_path,
+                            rec.error,
+                            rec.hint,
+                        )
                         raise
                 else:
                     if self._remote_walk_deferred is not None:
@@ -681,20 +1001,36 @@ class SyncEngine:
                     if self._is_isolatable_file_error(exc):
                         self.stats.file_errors += 1
                         has_child_errors = True
-                        logger.warning(
-                            "Skipping failed local removal for remotely deleted path %s: %s",
+                        rec = self._record_path_error(
                             stored_entry.rel_path,
-                            self._format_isolated_file_error(exc),
+                            operation="local_remove",
+                            direction="remote_to_local",
+                            exc=exc,
+                            category="isolated",
+                        )
+                        logger.warning(
+                            "Skipping failed local removal for remotely deleted path %s: %s (%s)",
+                            stored_entry.rel_path,
+                            rec.error,
+                            rec.hint,
                         )
                     elif (
                         self._is_retryable_single_path_error(exc)
                         and self._remote_walk_deferred is not None
                     ):
                         has_child_errors = True
-                        logger.warning(
-                            "Remote deletion reconciliation failed on %s (%s); continuing healthy siblings.",
+                        rec = self._record_path_error(
                             stored_entry.rel_path,
-                            self._format_isolated_file_error(exc),
+                            operation="local_remove",
+                            direction="remote_to_local",
+                            exc=exc,
+                            category="retryable",
+                        )
+                        logger.warning(
+                            "Remote deletion reconciliation failed on %s (%s); continuing healthy siblings. Hint: %s",
+                            stored_entry.rel_path,
+                            rec.error,
+                            rec.hint,
                         )
                         assert isinstance(exc, requests.RequestException)
                         if self._remote_walk_deferred.record_failure(
@@ -702,6 +1038,19 @@ class SyncEngine:
                         ):
                             raise
                     else:
+                        rec = self._record_path_error(
+                            stored_entry.rel_path,
+                            operation="local_remove",
+                            direction="remote_to_local",
+                            exc=exc,
+                            category="transient",
+                        )
+                        logger.warning(
+                            "Remote deletion reconciliation failed on %s (%s). Hint: %s",
+                            stored_entry.rel_path,
+                            rec.error,
+                            rec.hint,
+                        )
                         raise
                 else:
                     if self._remote_walk_deferred is not None:
@@ -721,6 +1070,7 @@ class SyncEngine:
                     local_mtime=stat_mtime,
                     local_size=0,
                 )
+                self._clear_path_error(rel_dir)
         return has_deferred_deletions, has_child_errors
 
     @staticmethod
@@ -812,6 +1162,8 @@ class SyncEngine:
             new_mtime=new_mtime,
         )
         self._consume_pending_remote_deletion(old_entry.rel_path, is_dir=True)
+        self._clear_path_error(old_entry.rel_path)
+        self._clear_path_error(remote_dir.rel_path)
         self.stats.files_moved_locally += 1
         logger.info(
             "Applied remote directory move locally (0 downloads): %s -> %s",
@@ -894,6 +1246,8 @@ class SyncEngine:
             new_mtime=new_stat.st_mtime,
         )
         self._consume_pending_remote_deletion(old_entry.rel_path, is_dir=False)
+        self._clear_path_error(old_entry.rel_path)
+        self._clear_path_error(remote_item.rel_path)
         self.stats.files_moved_locally += 1
         logger.info(
             "Applied remote file move locally (0 downloads): %s -> %s",
@@ -932,6 +1286,7 @@ class SyncEngine:
         ):
             stat = local_file.stat()
             if not self._is_locally_modified(stat.st_mtime, stat.st_size, stored):
+                self._clear_path_error(remote_item.rel_path)
                 return
             if not self.config.allows_local_to_remote:
                 return
@@ -983,6 +1338,7 @@ class SyncEngine:
                         local_mtime=stat.st_mtime,
                         local_size=stat.st_size,
                     )
+                    self._clear_path_error(remote_item.rel_path)
                     self.stats.files_linked_existing += 1
                     logger.info(
                         "Linked existing identical local file without transfer: %s",
@@ -1206,6 +1562,7 @@ class SyncEngine:
             local_mtime=local_mtime,
             local_size=local_size,
         )
+        self._clear_path_error(remote_item.rel_path)
         self.stats.files_downloaded += 1
         logger.info("Downloaded remote file: %s (%d bytes)", remote_item.rel_path, local_size)
 
@@ -1220,6 +1577,7 @@ class SyncEngine:
             return
         if not local_target.exists():
             self.state.remove_subtree(stored.rel_path)
+            self._clear_path_error(stored.rel_path)
             return
 
         if not stored.is_dir and local_target.is_file():
@@ -1341,6 +1699,7 @@ class SyncEngine:
                 raise failed_error
 
             self.stats.remote_deletes_applied_locally += 1
+            self._clear_path_error(stored.rel_path)
             logger.info("Deleted local directory (removed on remote): %s", stored.rel_path)
             return
 
@@ -1353,6 +1712,7 @@ class SyncEngine:
             self.unsuppress_local_path(stored.rel_path)
             raise
         self.state.remove_subtree(stored.rel_path)
+        self._clear_path_error(stored.rel_path)
         self.stats.remote_deletes_applied_locally += 1
         logger.info("Deleted local path (removed on remote): %s", stored.rel_path)
 
@@ -1528,6 +1888,9 @@ class SyncEngine:
                             moved_dir_dsts.add(dst_rel)
                         path_set.add(dst_rel)
                         tracker.record_success()
+                        self._clear_path_error(src_rel)
+                        self._clear_path_error(dst_rel)
+                        self._clear_path_error(f"{src_rel} -> {dst_rel}")
                         self.stats.files_moved_remotely += 1
                         actions_taken += 1
                         logger.info("Moved remote path via WebDAV MOVE: %s -> %s", src_rel, dst_rel)
@@ -1549,34 +1912,86 @@ class SyncEngine:
                             fallback_move_dst_for_src[src_rel] = dst_rel
                         elif self._is_isolatable_file_error(exc):
                             self.stats.file_errors += 1
+                            rec = self._record_path_error(
+                                f"{src_rel} -> {dst_rel}",
+                                operation="move",
+                                direction="local_to_remote",
+                                exc=exc,
+                                category="isolated",
+                            )
                             logger.warning(
-                                "Skipping local move %s -> %s due to isolated error: %s",
+                                "Skipping local move %s -> %s due to isolated error: %s (%s)",
                                 src_rel,
                                 dst_rel,
-                                self._format_isolated_file_error(exc),
+                                rec.error,
+                                rec.hint,
                             )
                         elif self._is_retryable_single_path_error(exc):
+                            rec = self._record_path_error(
+                                f"{src_rel} -> {dst_rel}",
+                                operation="move",
+                                direction="local_to_remote",
+                                exc=exc,
+                                category="retryable",
+                            )
                             logger.warning(
-                                "Local move %s -> %s failed (%s); will retry without blocking healthy files.",
+                                "Local move %s -> %s failed (%s); will retry without blocking healthy files. Hint: %s",
                                 src_rel,
                                 dst_rel,
-                                self._format_isolated_file_error(exc),
+                                rec.error,
+                                rec.hint,
                             )
                             deferred_move_blocked_paths.add(src_rel)
                             deferred_move_blocked_paths.add(dst_rel)
                             if tracker.record_failure(exc, move=(src_rel, dst_rel)):
                                 break
                         else:
+                            rec = self._record_path_error(
+                                f"{src_rel} -> {dst_rel}",
+                                operation="move",
+                                direction="local_to_remote",
+                                exc=exc,
+                                category="transient",
+                            )
+                            logger.warning(
+                                "Local move %s -> %s failed (%s). Hint: %s",
+                                src_rel,
+                                dst_rel,
+                                rec.error,
+                                rec.hint,
+                            )
                             raise
                     except Exception as exc:
                         if not self._is_isolatable_file_error(exc):
+                            rec = self._record_path_error(
+                                f"{src_rel} -> {dst_rel}",
+                                operation="move",
+                                direction="local_to_remote",
+                                exc=exc,
+                                category="transient",
+                            )
+                            logger.warning(
+                                "Local move %s -> %s failed (%s). Hint: %s",
+                                src_rel,
+                                dst_rel,
+                                rec.error,
+                                rec.hint,
+                            )
                             raise
                         self.stats.file_errors += 1
+                        rec = self._record_path_error(
+                            f"{src_rel} -> {dst_rel}",
+                            operation="move",
+                            direction="local_to_remote",
+                            exc=exc,
+                            category="isolated",
+                        )
                         logger.warning(
-                            "Skipping local move %s -> %s due to isolated error: %s",
+                            "Skipping local move %s -> %s due to isolated error: %s (%s)",
                             src_rel,
                             dst_rel,
-                            self._format_isolated_file_error(exc),
+                            rec.error,
+                            rec.hint,
                         )
 
                 # Reconcile tracked descendants inside moved directories that were deleted locally
@@ -1696,29 +2111,72 @@ class SyncEngine:
                                 if deleted_cleanly:
                                     parent = StateDB.parent_of(rel_path) or "/"
                                     affected_parents.add(parent)
+                                if rel_path in fallback_move_dst_for_src:
+                                    self._clear_path_error(
+                                        f"{rel_path} -> {fallback_move_dst_for_src[rel_path]}"
+                                    )
                                 succeeded_paths.add(rel_path)
                                 tracker.record_success()
                                 actions_taken += 1
+                            else:
+                                self._clear_path_error(rel_path)
+                                if rel_path in fallback_move_dst_for_src:
+                                    self._clear_path_error(
+                                        f"{rel_path} -> {fallback_move_dst_for_src[rel_path]}"
+                                    )
                     except Exception as exc:
+                        if local_target.exists():
+                            op_name = "mkcol" if local_target.is_dir() else "upload"
+                        else:
+                            op_name = "delete"
                         if self._is_isolatable_file_error(exc):
                             failed_paths.add(rel_path)
                             self.stats.file_errors += 1
-                            logger.warning(
-                                "Skipping local path %s due to isolated error: %s",
+                            rec = self._record_path_error(
                                 rel_path,
-                                self._format_isolated_file_error(exc),
+                                operation=op_name,
+                                direction="local_to_remote",
+                                exc=exc,
+                                category="isolated",
+                            )
+                            logger.warning(
+                                "Skipping local path %s due to isolated error: %s (%s)",
+                                rel_path,
+                                rec.error,
+                                rec.hint,
                             )
                         elif self._is_retryable_single_path_error(exc):
                             failed_paths.add(rel_path)
-                            logger.warning(
-                                "Local sync failed on %s (%s); will retry without blocking healthy files.",
+                            rec = self._record_path_error(
                                 rel_path,
-                                self._format_isolated_file_error(exc),
+                                operation=op_name,
+                                direction="local_to_remote",
+                                exc=exc,
+                                category="retryable",
+                            )
+                            logger.warning(
+                                "Local sync failed on %s (%s); will retry without blocking healthy files. Hint: %s",
+                                rel_path,
+                                rec.error,
+                                rec.hint,
                             )
                             assert isinstance(exc, requests.RequestException)
                             if tracker.record_failure(exc, rel_path=rel_path):
                                 break
                         else:
+                            rec = self._record_path_error(
+                                rel_path,
+                                operation=op_name,
+                                direction="local_to_remote",
+                                exc=exc,
+                                category="transient",
+                            )
+                            logger.warning(
+                                "Local sync failed on %s (%s). Hint: %s",
+                                rel_path,
+                                rec.error,
+                                rec.hint,
+                            )
                             raise
 
                 if (
@@ -1809,21 +2267,50 @@ class SyncEngine:
                         except Exception as exc:
                             if self._is_isolatable_file_error(exc):
                                 self.stats.file_errors += 1
-                                logger.warning(
-                                    "Skipping offline deletion push for %s due to isolated error: %s",
+                                rec = self._record_path_error(
                                     rel_path,
-                                    self._format_isolated_file_error(exc),
+                                    operation="delete",
+                                    direction="local_to_remote",
+                                    exc=exc,
+                                    category="isolated",
+                                )
+                                logger.warning(
+                                    "Skipping offline deletion push for %s due to isolated error: %s (%s)",
+                                    rel_path,
+                                    rec.error,
+                                    rec.hint,
                                 )
                             elif self._is_retryable_single_path_error(exc):
-                                logger.warning(
-                                    "Offline deletion push failed on %s (%s); will retry without blocking healthy files.",
+                                rec = self._record_path_error(
                                     rel_path,
-                                    self._format_isolated_file_error(exc),
+                                    operation="delete",
+                                    direction="local_to_remote",
+                                    exc=exc,
+                                    category="retryable",
+                                )
+                                logger.warning(
+                                    "Offline deletion push failed on %s (%s); will retry without blocking healthy files. Hint: %s",
+                                    rel_path,
+                                    rec.error,
+                                    rec.hint,
                                 )
                                 assert isinstance(exc, requests.RequestException)
                                 if tracker.record_failure(exc, rel_path=rel_path):
                                     break
                             else:
+                                rec = self._record_path_error(
+                                    rel_path,
+                                    operation="delete",
+                                    direction="local_to_remote",
+                                    exc=exc,
+                                    category="transient",
+                                )
+                                logger.warning(
+                                    "Offline deletion push failed on %s (%s). Hint: %s",
+                                    rel_path,
+                                    rec.error,
+                                    rec.hint,
+                                )
                                 raise
 
                 if (
@@ -1909,26 +2396,55 @@ class SyncEngine:
                     except Exception as exc:
                         if self._is_isolatable_file_error(exc):
                             self.stats.file_errors += 1
-                            logger.warning(
-                                "Skipping remote directory creation for %s due to isolated error: %s",
+                            rec = self._record_path_error(
                                 dir_rel,
-                                self._format_isolated_file_error(exc),
+                                operation="mkcol",
+                                direction="local_to_remote",
+                                exc=exc,
+                                category="isolated",
+                            )
+                            logger.warning(
+                                "Skipping remote directory creation for %s due to isolated error: %s (%s)",
+                                dir_rel,
+                                rec.error,
+                                rec.hint,
                             )
                             dirs.remove(d)
                         elif (
                             deferred_tracker is not None
                             and self._is_retryable_single_path_error(exc)
                         ):
-                            logger.warning(
-                                "Local sync failed on %s (%s); will retry without blocking healthy files.",
+                            rec = self._record_path_error(
                                 dir_rel,
-                                self._format_isolated_file_error(exc),
+                                operation="mkcol",
+                                direction="local_to_remote",
+                                exc=exc,
+                                category="retryable",
+                            )
+                            logger.warning(
+                                "Local sync failed on %s (%s); will retry without blocking healthy files. Hint: %s",
+                                dir_rel,
+                                rec.error,
+                                rec.hint,
                             )
                             dirs.remove(d)
                             assert isinstance(exc, requests.RequestException)
                             if deferred_tracker.record_failure(exc, rel_path=dir_rel):
                                 return actions
                         else:
+                            rec = self._record_path_error(
+                                dir_rel,
+                                operation="mkcol",
+                                direction="local_to_remote",
+                                exc=exc,
+                                category="transient",
+                            )
+                            logger.warning(
+                                "Remote directory creation failed on %s (%s). Hint: %s",
+                                dir_rel,
+                                rec.error,
+                                rec.hint,
+                            )
                             raise
 
             for fname in files:
@@ -1975,24 +2491,53 @@ class SyncEngine:
                 except Exception as exc:
                     if self._is_isolatable_file_error(exc):
                         self.stats.file_errors += 1
-                        logger.warning(
-                            "Skipping local file %s due to isolated error: %s",
+                        rec = self._record_path_error(
                             file_rel,
-                            self._format_isolated_file_error(exc),
+                            operation="upload",
+                            direction="local_to_remote",
+                            exc=exc,
+                            category="isolated",
+                        )
+                        logger.warning(
+                            "Skipping local file %s due to isolated error: %s (%s)",
+                            file_rel,
+                            rec.error,
+                            rec.hint,
                         )
                     elif (
                         deferred_tracker is not None
                         and self._is_retryable_single_path_error(exc)
                     ):
-                        logger.warning(
-                            "Local sync failed on %s (%s); will retry without blocking healthy files.",
+                        rec = self._record_path_error(
                             file_rel,
-                            self._format_isolated_file_error(exc),
+                            operation="upload",
+                            direction="local_to_remote",
+                            exc=exc,
+                            category="retryable",
+                        )
+                        logger.warning(
+                            "Local sync failed on %s (%s); will retry without blocking healthy files. Hint: %s",
+                            file_rel,
+                            rec.error,
+                            rec.hint,
                         )
                         assert isinstance(exc, requests.RequestException)
                         if deferred_tracker.record_failure(exc, rel_path=file_rel):
                             return actions
                     else:
+                        rec = self._record_path_error(
+                            file_rel,
+                            operation="upload",
+                            direction="local_to_remote",
+                            exc=exc,
+                            category="transient",
+                        )
+                        logger.warning(
+                            "Local upload failed on %s (%s). Hint: %s",
+                            file_rel,
+                            rec.error,
+                            rec.hint,
+                        )
                         raise
 
         return actions
@@ -2031,6 +2576,7 @@ class SyncEngine:
                     local_mtime=mtime,
                     local_size=0,
                 )
+                self._clear_path_error(curr)
                 parent = StateDB.parent_of(curr) or "/"
                 affected_parents.add(parent)
 
@@ -2170,6 +2716,7 @@ class SyncEngine:
             return False
 
         self.state.remove_subtree(rel_path)
+        self._clear_path_error(rel_path)
         self.stats.local_deletes_pushed_remotely += 1
         logger.info("Deleted remote path (%s): %s", reason, rel_path)
         return True
@@ -2253,6 +2800,7 @@ class SyncEngine:
             local_mtime=stat.st_mtime,
             local_size=stat.st_size,
         )
+        self._clear_path_error(rel_path)
         if self._remote_walk_uploaded_parents is not None:
             self._remote_walk_uploaded_parents.add(StateDB.parent_of(rel_path) or "/")
         self.stats.files_uploaded += 1

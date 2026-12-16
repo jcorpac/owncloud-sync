@@ -315,6 +315,7 @@ class WebhookAndHealthServer:
     Lightweight HTTP server exposing:
       - GET  /health       -> Docker healthcheck endpoint (verifies StateDB & daemon liveness)
       - GET  /stats        -> Churn reduction & runtime sync telemetry JSON
+      - GET  /errors       -> Per-path error details, troubleshooting hints, and retry queue JSON
       - POST /notify       -> Immediate webhook trigger for remote sync check
       - POST /trigger-sync -> Alias for /notify
     """
@@ -327,12 +328,14 @@ class WebhookAndHealthServer:
         *,
         health_provider: Callable[[], tuple[bool, dict[str, object]]] | None = None,
         stats_provider: Callable[[], dict[str, object]] | None = None,
+        errors_provider: Callable[[], dict[str, object]] | None = None,
     ) -> None:
         self.config = config
         self.engine = engine
         self.on_trigger = on_trigger
         self.health_provider = health_provider
         self.stats_provider = stats_provider
+        self.errors_provider = errors_provider
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -418,6 +421,8 @@ class WebhookAndHealthServer:
                         "local_deletes_pushed_remotely": st.local_deletes_pushed_remotely,
                         "conflicts_resolved": st.conflicts_resolved,
                         "file_errors": st.file_errors,
+                        "active_file_errors": parent.engine.active_error_count(),
+                        "failing_files": parent.engine.get_active_errors_summary(limit=20),
                         "push_events_received": st.push_events_received,
                         "inotify_overflow_recoveries": st.inotify_overflow_recoveries,
                         "last_root_etag": st.last_root_etag,
@@ -429,6 +434,20 @@ class WebhookAndHealthServer:
                             payload.update(parent.stats_provider())
                         except Exception:
                             pass
+                    self._send_json(200, payload)
+                    return
+                if route == "/errors":
+                    payload: dict[str, object] = {
+                        "status": "ok",
+                        "time": time.time(),
+                    }
+                    if parent.errors_provider is not None:
+                        try:
+                            payload.update(parent.errors_provider())
+                        except Exception:
+                            payload.update(parent.engine.get_error_report())
+                    else:
+                        payload.update(parent.engine.get_error_report())
                     self._send_json(200, payload)
                     return
                 self._send_json(404, {"error": "Not found"})
@@ -481,7 +500,7 @@ class WebhookAndHealthServer:
         )
         self._thread.start()
         logger.info(
-            "Started health/webhook HTTP server on http://%s:%d (/health, /stats, /notify)",
+            "Started health/webhook HTTP server on http://%s:%d (/health, /stats, /errors, /notify)",
             self.config.webhook_host,
             self.config.webhook_port,
         )

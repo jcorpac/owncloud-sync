@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import email.utils
+import json
 import logging
 import threading
 import time
@@ -502,6 +503,44 @@ class DaemonErrorHandlingDaemonResilienceTest(DaemonResilienceTestCase):
         finally:
             daemon2.state.close()
 
+    def test_sync_daemon_runtime_stats_and_error_diagnostics_across_directions(self) -> None:
+        """SyncDaemon.get_runtime_stats() and get_error_diagnostics() reflect engine errors, watcher retries, and direction."""
+        daemon = self._new_daemon("daemon_diag_state")
+        try:
+            daemon.engine._record_path_error(
+                "/Docs/err.md",
+                operation="upload",
+                direction="local_to_remote",
+                exc=RuntimeError("Upload failed for url: https://user:TopSecret@cloud.example.com/dav/spaces/sp1/Docs/err.md"),
+                category="retryable",
+            )
+            with daemon.watcher._lock:
+                daemon.watcher._pending["/Docs/err.md"] = time.monotonic()
+                daemon.watcher._path_retry_state["/Docs/err.md"] = (2, time.monotonic() + 8.0)
+
+            stats = daemon.get_runtime_stats()
+            self.assertIn("remote_connected", stats)
+            self.assertIn("deferred_retry_paths", stats)
+            self.assertEqual(len(stats["deferred_retry_paths"]), 1)
+            self.assertEqual(stats["deferred_retry_paths"][0]["path"], "/Docs/err.md")
+
+            diag = daemon.get_error_diagnostics()
+            self.assertEqual(diag["active_error_count"], 1)
+            self.assertEqual(len(diag["deferred_local_retries"]), 1)
+            serialized = json.dumps(diag)
+            self.assertNotIn("TopSecret", serialized)
+            self.assertNotIn("sp1", serialized)
+        finally:
+            daemon.state.close()
+
+        daemon_dl = self._new_daemon("daemon_diag_dl_state")
+        try:
+            daemon_dl.config.sync_direction = "download_only"
+            self.assertEqual(daemon_dl.get_runtime_stats()["deferred_retry_paths"], [])
+            self.assertEqual(daemon_dl.get_error_diagnostics()["deferred_local_retries"], [])
+        finally:
+            daemon_dl.state.close()
+
 
 class DaemonErrorHandlingPhase2SecretTest(Phase2SecretEngineTestCase):
     def test_daemon_and_watcher_survive_webdav_protocol_error_without_leaking_secrets(self) -> None:
@@ -749,6 +788,13 @@ class DaemonErrorHandlingEngineTest(SyncEngineTestCase):
         )
         self.assertNotIn("TOP_SECRET_WSS", sanitized_wss)
         self.assertNotIn("secret=999", sanitized_wss)
+
+        sanitized_bare = SyncDaemon._sanitize_error_text(
+            "Error on /dav/spaces/sp-secret-99/doc.md and /remote.php/dav/files/alice/a and /remote.php/dav/uploads/bob/u1"
+        )
+        self.assertNotIn("sp-secret-99", sanitized_bare)
+        self.assertNotIn("alice", sanitized_bare)
+        self.assertNotIn("bob", sanitized_bare)
 
 
 class DaemonErrorHandlingSeededTest(SeededEngineTestCase):

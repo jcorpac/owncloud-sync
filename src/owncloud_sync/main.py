@@ -130,6 +130,9 @@ class SyncDaemon:
             cleaned,
             flags=re.IGNORECASE,
         )
+        cleaned = re.sub(r"/dav/spaces/[^\s'\"/]+", "/dav/spaces/<redacted>", cleaned)
+        cleaned = re.sub(r"/remote\.php/dav/files/[^\s'\"/]+", "/remote.php/dav/files/<redacted>", cleaned)
+        cleaned = re.sub(r"/remote\.php/dav/uploads/[^\s'\"/]+", "/remote.php/dav/uploads/<redacted>", cleaned)
         return cleaned.strip()
 
     @staticmethod
@@ -255,7 +258,24 @@ class SyncDaemon:
                 self._push_listener is not None and self._push_listener.is_active
             ),
             "pending_local_events": self.watcher.pending_event_count(),
+            "deferred_retry_paths": (
+                self.watcher.get_pending_retry_details(limit=20)
+                if self.config.allows_local_to_remote
+                else []
+            ),
         }
+
+    def get_error_diagnostics(self) -> dict[str, object]:
+        """Returns sanitized per-path error diagnostics and retry queues for GET /errors."""
+        report = self.engine.get_error_report()
+        report["remote_connected"] = self._remote_connected
+        report["last_error"] = self._last_error
+        report["deferred_local_retries"] = (
+            self.watcher.get_pending_retry_details(limit=50)
+            if self.config.allows_local_to_remote
+            else []
+        )
+        return report
 
     def _start_or_restart_push_listener(self, caps: ServerCapabilities) -> None:
         if not self.config.allows_remote_to_local or self._stop_event.is_set():
@@ -293,6 +313,7 @@ class SyncDaemon:
                 on_trigger=self.trigger_remote_check,
                 health_provider=self.get_health_status,
                 stats_provider=self.get_runtime_stats,
+                errors_provider=self.get_error_diagnostics,
             )
             self._http_server.start()
 

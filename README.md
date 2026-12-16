@@ -231,6 +231,8 @@ Example `/stats` response:
   "local_deletes_pushed_remotely": 0,
   "conflicts_resolved": 0,
   "file_errors": 0,
+  "active_file_errors": 0,
+  "failing_files": [],
   "push_events_received": 3,
   "inotify_overflow_recoveries": 0,
   "last_root_etag": "672e9f10a8b42",
@@ -240,10 +242,18 @@ Example `/stats` response:
   "last_error": null,
   "watcher_alive": true,
   "push_listener_active": true,
-  "pending_local_events": 0
+  "pending_local_events": 0,
+  "deferred_retry_paths": []
 }
 ```
 Notice `skipped_unchanged_roots: 119` out of `120` checks—119 polling intervals finished with a single `Depth: 0` request on `/` without scanning any of the 1,420 folders.
+
+### Troubleshooting Failing Files (`/errors`)
+When any file or folder fails to sync, inspect the exact failing paths, server error details, troubleshooting hints, and pending per-path retry timers:
+```bash
+curl http://localhost:18080/errors
+```
+`GET /errors` returns `active_error_count`, `active_errors` (currently failing paths with `operation`, `direction`, `status_code`, `error`, `hint`, `count`, and timestamps — automatically cleared once a path succeeds), `recent_errors` (rolling history of recent failures), and `deferred_local_retries` (paths currently in per-path exponential backoff). The top 20 active failures and deferred retries are also summarized directly in `GET /stats` (`failing_files` and `deferred_retry_paths`).
 
 ### Triggering an Immediate Remote Sync (`/notify`)
 Force an immediate Root `ETag` check outside the normal interval (alias: `/trigger-sync`):
