@@ -21,3 +21,7 @@ services:
       - ${NAS_STATE_PATH:-./state}:/data/state:rw
     ports:
       - "${SYNC_WEBHOOK_PORT:-18080}:${SYNC_WEBHOOK_PORT:-18080}"
+    # Optional custom DNS servers (avoids 4s failover timeouts if host primary DNS is unreachable)
+    dns:
+      - ${DNS_PRIMARY:-1.1.1.1}
+      - ${DNS_SECONDARY:-8.8.8.8}
